@@ -3995,8 +3995,8 @@ out of the picture, so its column is the real need: **~12.4 GB with a 16 GB card
 with every expert in RAM** at 32k after one short request, and **14.2 GB / 23.1 GB** at 64k
 with the window full (table above). On a 32 GB machine that leaves ~17 GB with a 16 GB
 card and ~9 GB with an 8 GB one -- enough for Windows (~3-4 GB) and the app's own process
-(~0.5 GB), tight with a browser full of tabs. Commit (~28 GB) is RAM plus page file; a normal system-managed page file carries
-it. The app keeps mmap, which is ~4% slower at reading prompts but degrades under memory
+(~0.5 GB), tight with a browser full of tabs. Commit (~28 GB) is RAM plus page file; a
+normal system-managed page file carries it. The app keeps mmap, which is ~4% slower at reading prompts but degrades under memory
 pressure instead of refusing to start.
 
 ### CUDA 12.4, not 13.5
@@ -4031,8 +4031,8 @@ job** on a 5060 Ti, then cached by the driver.
   is older than the model needs, the engine itself: downloaded, unpacked beside the old
   folder, swapped by rename. Refused while a job runs. `DOWNLOAD_MODELS.bat` replaces an
   old build instead of skipping the folder.
-- No Low Quality entry. On an 8 GB card the same file runs with every expert in RAM at
-  roughly 60% of the 16 GB speed, which is a better trade than a 2-bit quant: §11.1's rule
+- No Low Quality entry. On an 8 GB card the same file runs with all but two layers'
+  experts in RAM at 60-70% of the 16 GB speed (table above), which is a better trade than a 2-bit quant: §11.1's rule
   that sub-4-bit quants mangle names and figures applies to this model too.
 
 ### The documents outgrew 12,000 tokens
@@ -4059,8 +4059,8 @@ The other session's raw-transcript runs agree on the size: Qwen4's documents wer
 - `llm.ctx_size` 32768 → **65536**, the placement charging for it as above.
 - The final call: **24,000 is a reservation, not a limit.** `_fit_for_final` consolidates
   the notes until they leave 24,000 of room; the call itself is then granted everything
-  left in the window (`ctx - prompt - 2000`): ~47.7k after this meeting's notes, ~38k
-  after five hours'. A reservation as large as the longest possible document would force
+  left in the window (`ctx - prompt - 2000`): ~47.7k after this meeting's notes, ~33k
+  after a 4h21m meeting's (below). A reservation as large as the longest possible document would force
   extra group-reduce tiers -- and lose detail -- on every long meeting, for room seldom
   used. The cost is a model stuck in a loop, which now runs to the end of the window
   (~15 minutes) before stopping. A server on a port stays bounded at 32,000, since its
@@ -4118,6 +4118,35 @@ consolidation tier, as designed.
 Generation during the documents measured 24.9-26.0 tok/s over the whole call, which
 includes reading 31.7k tokens of notes (~2 minutes) and the thinking; the probes' 46 tok/s
 is the generation rate alone.
+
+The same recording again at the 8000 cap, 69 minutes:
+
+| map note | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| tokens | 5,897 | 4,310 | 5,062 | 4,974 | 3,892 | 5,195 |
+
+All six finished on their own; 29.3k tokens of notes left the final calls 33.2k of room.
+Summary 11,691 and minutes 8,082 tokens, both finished on their own. **Note length varies a
+great deal from run to run** -- the map calls sample at temperature 0.7, and the same first
+chunk gave 4,247 tokens one run and 5,897 the next -- so one run's longest note says little
+about the next; the cap has to sit well above the typical note, not just above one draw.
+
+### Reprocessing a recording lost its voice clips
+
+That second run produced *"samples: 0 clips for 15 speakers"*, and the finished page had
+no naming panel. Diarization was identical (clusters 290 → 15, coverage 100%); every
+`ffmpeg` cut failed. Reprocessing a recording reuses its meeting folder, the clips had
+fixed names (`spk03_2.mp3`), and the first run's finished page was open in the browser
+throughout -- and an `<audio>` element that has loaded only the start of a clip keeps its
+range request, and so the server's file handle, open. On Windows such a file cannot be
+overwritten. `_extract` threw ffmpeg's error away and counted the clip as missing.
+
+Clips are now named per run (`spk03_2_<run>.mp3`, the job id's first eight hex digits), so
+a rerun never has to overwrite a file that may be in use; older clips are deleted when
+they can be and left when they cannot; and a failed cut logs ffmpeg's last line. Reproduced
+by holding a clip open and cutting again into the same folder: both cuts succeeded, and the
+unheld old clip was removed. The sample route accepts both name shapes, so meetings
+processed before this still play.
 
 # What this codebase keeps teaching
 

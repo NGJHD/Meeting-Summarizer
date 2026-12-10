@@ -76,7 +76,7 @@ Marked **(shipped)** where the file is inside the `-full` zip rather than downlo
 | [pyannote segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0) (ONNX re-export) **(shipped)** | Speaker segmentation | MIT |
 | [NVIDIA TitaNet-Large](https://huggingface.co/nvidia/speakerverification_en_titanet_large) (ONNX re-export) **(shipped)** | Speaker embedding | **CC-BY-4.0** |
 | [wav2vec 2.0 Base 960h](https://github.com/facebookresearch/fairseq/tree/main/examples/wav2vec) (ONNX export, ours) **(shipped)** | Word-level forced alignment | MIT |
-| [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) — UD-IQ4_XS and IQ3_XXS | Summaries and minutes | Apache-2.0 |
+| [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) — UD-Q4_K_XL | Summaries and minutes | Apache-2.0 |
 
 The ONNX re-exports of the two speaker models are distributed by the sherpa-onnx project.
 

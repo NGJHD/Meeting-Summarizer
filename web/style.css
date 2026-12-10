@@ -139,6 +139,20 @@ select { min-width: 150px; }
 
 .result-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
 .result-head h2 { margin: 0; font-size: 20px; }
+/* The finished page: the app's title and tagline give way to a large Back,
+   in the title's place; About stays on the right (operator's design). */
+.back {
+  display: inline-flex; align-items: center; gap: 10px;
+  padding: 10px 22px 10px 16px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: #ffffff; color: var(--ink);
+  font: inherit; font-size: 19px; font-weight: 600; cursor: pointer;
+  box-shadow: 0 1px 2px rgba(20, 23, 26, 0.06);
+}
+.back[hidden] { display: none; }
+.back:hover { background: #f1f4f8; border-color: #b9c0c9; }
+.head.finished h1, .head.finished .sub { display: none; }
+.back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .result-actions { display: flex; gap: 10px; }
 
 .tabs { display: flex; gap: 6px; margin: 18px 0 0; border-bottom: 1px solid var(--line); }

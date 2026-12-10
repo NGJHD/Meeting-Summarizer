@@ -25,6 +25,8 @@ silently substitute your own approach.
 4. **Non-technical end user.** They will not read a README, edit a config file, or
    understand an error message containing a stack trace.
 5. **Single machine target.** Windows 11, NVIDIA GPU with 16GB VRAM, 32GB system RAM.
+   An 8GB card works too, with more of the language model in system RAM (§11.1); 32GB of
+   RAM is what makes that fit.
    The only external dependency you may assume is an installed display driver.
 
    **AMD and Intel are supported too**, via Vulkan — one cross-vendor binary, integrated
@@ -158,7 +160,8 @@ separate `NV_coopmat2` path this flag does not touch, and Intel works as shipped
 arithmetic and llama.cpp's `-ngl auto` size against that number and fail with
 `vk::Queue::submit: ErrorOutOfDeviceMemory`. So on unified memory:
 
-- **never** the large model, whatever it advertises (`choose_key`);
+- **never** a large *dense* model, whatever it advertises (`choose_key`); the
+  mixture-of-experts Qwen4 runs there on the processor, with ~3B active parameters;
 - **the CPU build for the language model** (`resolve_backend`), not the Vulkan
   build with the layers switched off. Those differ: with the Vulkan backend
   registered the scheduler still routes prefill to the integrated GPU, which is
@@ -211,7 +214,7 @@ MeetingSummariser\
     segmentation-3.0.onnx
     speaker-embedding.onnx
     Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf  <- the language model: weights + MTP head
-    Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf  <- its per-layer n-gram table, kept in RAM
+    Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf  <- its per-layer n-gram table, kept off the card
   prompts\
     map.txt
     group_reduce.txt
@@ -247,7 +250,7 @@ MeetingSummariser\
       <meeting name>_minutes.md
       speaker_samples\
         samples.json
-        spk00_1.mp3 ...
+        spk00_1_<run>.mp3 ...  <- named per run (§13.9)
 ```
 
 Filenames keep the meeting prefix inside the folder, so a document still identifies
@@ -274,7 +277,7 @@ operator edits this file in Notepad; the end user never sees it.
     "port": 8080,
     "startup_timeout_s": 180,
     "idle_timeout_s": 300,
-    "spec_type": "",
+    "spec_type": "auto",
     "external": { "enabled": false, "port": 9931 }
   },
   "chunking": {
@@ -340,7 +343,7 @@ operator edits this file in Notepad; the end user never sees it.
 the operator sets it explicitly.
 
 Everything marked `"auto"` is **detected per machine, not guessed**, and an explicit value
-always wins: `llm.model` picks the quantisation this card can hold (§13.3),
+always wins: `llm.model` picks the model this machine can load (§13.3),
 `llm.gpu_layers`, `llm.cpu_ffn_regex` and `llm.n_cpu_moe` decide where the weights live (§11.1),
 `llm.threads` omits the flag so llama.cpp uses the physical core count, and `gpu.backend`
 chooses CUDA, Vulkan or CPU per engine (§2.1).
@@ -349,8 +352,9 @@ chooses CUDA, Vulkan or CPU per engine (§2.1).
 dropdown sets `llm.external` when `Port` is chosen and clears it otherwise (§13.3); the
 Output dropdown writes `ui.mode` (§13.2). Both are written on change, both are validated
 before being stored and again when read back, and neither touches anything else here.
-`llm.spec_type` is speculative decoding — `""` omits the flag, `"draft-mtp"` uses the
-multi-token-prediction layer carried inside the GGUF itself.
+`llm.spec_type` is speculative decoding — `"auto"` uses the multi-token-prediction layer
+carried inside the GGUF (always on Qwen4; on the legacy dense model only without an
+offload), `""` omits the flag, `"draft-mtp"` forces it.
 `thinking.reduce_budget_tokens` caps reasoning so it cannot eat the whole of
 `max_tokens` and leave no document behind (§11.2). The measurements behind each are in
 `BUILD_NOTES.md`.
@@ -682,10 +686,13 @@ MAP over N chunks  →  N sets of notes  →  FINAL REDUCE  →  document
 
 ### 10.3 Three-tier reduce (chunk count > `group_reduce_threshold`) — REQUIRED
 
-**This is not optional and it is the reason this section exists.** With 11 chunks, a
-two-tier reduce feeds ~16.5k tokens of notes plus up to 8k of output plus thinking tokens
-into a 32k context. It does not fail cleanly — it silently drops material from the middle
-of the meeting, which is the failure mode least likely to be noticed.
+**This is not optional and it is the reason this section exists.** A two-tier reduce
+over too many notes does not fail cleanly — it silently drops material from the middle of
+the meeting, which is the failure mode least likely to be noticed. With Qwen4 the notes
+run ~4,000-6,000 tokens a chunk (§9az): six chunks of a 4h21m meeting came to 30-32k
+tokens, and eight would pass what a 64k window can hold beside the 24,000 reservation
+(§11.2). So besides the chunk-count threshold, `_fit_for_final` adds a tier whenever the
+assembled final prompt would not leave that reservation.
 
 ```
 MAP over N chunks
@@ -694,8 +701,8 @@ MAP over N chunks
   → FINAL REDUCE over the section summaries  →  document
 ```
 
-An 8-hour meeting: 11 chunks → 3 groups → 3 section summaries (~7.5k tokens) → one final
-call. Comfortable.
+An 8-hour meeting: 11 chunks → 3 groups → 3 section summaries (up to
+`max_group_output_tokens` 5000 each, ~15k) → one final call. Comfortable.
 
 **Generalise this.** If the number of section summaries ever exceeds
 `group_reduce_threshold`, apply the grouping step again recursively. It should not happen
@@ -706,10 +713,11 @@ Before every LLM call, assert that the assembled prompt fits within
 rather than sending it.
 
 **`ctx_size` is the running server's, not ours.** With the Port option (§13.3) the server
-was started by somebody else and may be smaller — the operator's own launcher uses
-`-c 16384`, half our default. It is read from `/props` at attach; the chunker sizes
-`target_tokens` to it too, so a chunk built for 32k is not refused by a guard measuring
-16k. A guard measuring the wrong number does not guard.
+was started by somebody else and may be smaller than our 65536. It is read from `/props`
+at attach; the chunker sizes `target_tokens` to it too, so a chunk built for 64k is not
+refused by a guard measuring less. A guard measuring the wrong number does not guard. A
+server much under ~32k cannot hold the final reservation at all, and the job says its
+context is too small.
 
 ---
 
@@ -758,8 +766,8 @@ about 3B active per token, and that changes placement completely
   `hardware.moe_cpu_layers` computes N from measured VRAM and the context: ~550 MiB per
   layer on the card, after a 1.5 GiB reserve.
 - **The second file stays off the card.** It is a 10.7 GiB per-layer n-gram table, read
-  as a lookup; `per_layer_token_embd=CPU` keeps it in RAM, and llama.cpp reads its rows
-  from disk on demand.
+  as a lookup: `per_layer_token_embd=CPU` keeps it off the card, and llama.cpp reads its
+  rows from disk on demand, so it needs neither VRAM nor resident RAM.
 - **One model serves every card**, so there is no longer a Low Quality model. Measured
   at 64k with the context 97% full (63,870 tokens), no slowdown at the end:
 
@@ -858,8 +866,8 @@ Shut the server down when the job finishes. Do not leave 14GB of VRAM allocated.
 
 ### 11.2 Sampling parameters
 
-The model is a hybrid thinking model with **extra-high reasoning effort enabled by
-default**. Left alone it will burn thousands of reasoning tokens on every map call. On an
+The model is a hybrid thinking model that **thinks by default** (Qwen4 at `high`, Qwen3.8
+at extra-high). Left alone it will burn thousands of reasoning tokens on every map call. On an
 8-hour recording that is 11 map calls, and it will turn a 40-minute job into a 2-hour one.
 
 **Map and group-reduce calls — thinking OFF:**
@@ -897,7 +905,8 @@ accepts (`medium`→`high`, `none`→`off`, and back), and on a server on a port
 none at all unless the served model's name identifies the family. Map calls send only
 `enable_thinking: false`; on Qwen4 that measured zero reasoning tokens.
 
-**`max_tokens` is 24000, and the context 65536.** Thinking and the document share it.
+**The final call: 24000 reserved, the rest of the 65536 window granted.** Thinking and the
+document share `max_tokens`.
 It was 8000, then 12000 when Qwen3.8 measured ~3440 thinking + a 4158-token document at
 3h51m (`BUILD_NOTES.md` §9x). Qwen4 writes about twice as much: on a 2h12m meeting both
 documents used the whole 4000 of thinking and then **hit 12000 mid-sentence**, the summary
@@ -905,14 +914,15 @@ at 7977 document tokens and the minutes at 7150 (§9az).
 
 24000 is the **reservation**, not the limit: the notes are consolidated until they leave
 that much room, and the call itself is then given **everything left in the window**,
-`ctx - prompt - 2000` — ~47k after a 2h12m meeting's notes, ~38k after five hours'. A
-reservation as large as the longest possible document would force extra consolidation
-tiers, and lose detail, on every long meeting for room rarely used. The cost is a model
-stuck in a loop, which runs to the end of the window (~15 minutes) before the truncation
-marker below catches it. It needs the larger window: 5 hours of notes (~25k) + 24000 +
-2000 is ~51k. Only 10 of
-Qwen4's 40 blocks keep a KV cache, so 64k costs ~870 MiB of VRAM over 32k, which the
-placement charges for.
+`ctx - prompt - 2000` — ~47k after a 2h12m meeting's 15.8k tokens of notes, ~33k after a
+4h21m meeting's 30-32k. Measured there, both documents finished on their own at 8,000-
+11,700 tokens after ~4,000 of thinking (§9az). A reservation as large as the longest
+possible document would force extra consolidation tiers, and lose detail, on every long
+meeting for room rarely used. The cost is a model stuck in a loop, which runs to the end
+of the window (~15 minutes) before the truncation marker below catches it. It needs the
+larger window: five hours of notes (~37k) + 24000 + 2000 is ~63k. Only 10 of Qwen4's 40
+blocks keep a KV cache, so 64k costs ~870 MiB of VRAM over 32k, which the placement
+charges for.
 
 **A document that still reaches the cap is marked, never passed off as complete.** The
 reduce appends *"This document reached the length limit and ends early"* and the log says
@@ -1116,7 +1126,7 @@ Single page, no framework, no bundler, no CDN references. Everything served loca
    `llm.model`, `llm.cpu_ffn_regex` and `llm.n_cpu_moe` default to `"auto"`; an
    explicit value in `config.json` still wins.
 
-   **`Port` is the third entry**, added at the operator's request. It reveals a port box
+   **`Port` is the second entry**, added at the operator's request. It reveals a port box
    (default **9931**) and sends every LLM call to `127.0.0.1:<port>` instead of launching
    anything of ours — no weights loaded, no VRAM taken, no process to kill. Only the LLM
    stages go there; ffmpeg, whisper, diarization and merge stay local. Not a settings
@@ -1130,7 +1140,7 @@ Single page, no framework, no bundler, no CDN references. Everything served loca
 
    **The choice is remembered, and only this one.** It writes `llm.external.enabled` and
    `llm.external.port` on change, not on Process, so setting up a port and closing the
-   window does not lose it. High or Low clears the flag and the next launch re-detects —
+   window does not lose it. Choosing a model clears the flag and the next launch re-detects —
    detection beats a choice made once on a machine whose card may since have changed. The
    port number survives either way. The Output dropdown's `ui.mode` (§13.2) is the only
    other thing the UI writes; nothing else in `config.json` is touched by it.
@@ -1153,6 +1163,9 @@ Single page, no framework, no bundler, no CDN references. Everything served loca
 7. Progress area — current stage, percentage, elapsed time, live ETA, scrolling log.
 8. Result area — a button that opens **this meeting's own folder**, plus the rendered
    Markdown inline, with a tab per document (`Summary` / `Minutes` / `Transcript`).
+   A large **Back** button takes the place of the app's title and tagline on this page
+   (operator's design); it returns to the upload form, as *Process Another Meeting* at the
+   bottom does, without scrolling past a long document. About stays on the right.
 
    There is one transcript tab, not two. Once names have been applied the named
    transcript is the one worth reading, so it takes the slot; the raw labelled file
@@ -1175,6 +1188,11 @@ Single page, no framework, no bundler, no CDN references. Everything served loca
 
    A speaker label in the rendered transcript is clickable; it jumps to that speaker's
    row here and focuses the name box.
+
+   **Clips are named per run** (`spk03_2_<run>.mp3`). Reprocessing a recording reuses its
+   meeting folder, and a finished page left open keeps its audio players' downloads — and
+   so the files — open; on Windows those cannot be overwritten. Under fixed names every
+   clip of a rerun failed and the panel vanished. A failed clip now logs ffmpeg's reason.
 10. Rebuild buttons on the finished page — *"Write minutes"* / *"Rewrite the summary"*.
    This is where a model call belongs: getting the other document after a single-mode
    run, or having a document re-written now that the speakers have names. One final
@@ -1213,8 +1231,8 @@ flight, the stored median for the rest — and price not-yet-planned stages from
 per audio-hour. Both live in `calibration.json`.
 
 **Progress inside a single LLM call** must not be `tokens / max_tokens`. `max_tokens` is
-a cap, not an expectation — the reduce cap is 8000 and a real document is 1500–2500 — so
-that formula crawls to a third and then jumps. Take the greater of the token fraction and
+a cap, not an expectation — the final call may be granted 30-47k and a real document is
+8-12k — so that formula crawls to a third and then jumps. Take the greater of the token fraction and
 `1 - e^(-elapsed/expected)`, where `expected` is the measured cost of that stage on this
 machine. The asymptote is the point: however wrong the expectation is, the bar cannot
 stall and cannot overshoot.
@@ -1366,7 +1384,9 @@ Requirements:
   update check itself goes through the server, never from the page.
 - Do not bind the server to anything except `127.0.0.1`.
 - Do not write to `%APPDATA%`, `%USERPROFILE%` or the registry. Everything stays inside
-  the app folder so the whole thing is portable and deletable.
+  the app folder so the whole thing is portable and deletable. (The NVIDIA driver keeps
+  its own compiled-kernel cache under `%APPDATA%\NVIDIA\ComputeCache`; that is the
+  driver's, written whenever a CUDA program runs, and outside the app's control.)
 - Do not read whole audio files or whole uploads into memory. Stream everything.
 - Do not delete the merged transcript after producing the summary. Keep it.
 - Do not hard-code any assumption that a recording is 4 hours long.
@@ -1456,6 +1476,10 @@ The build is done when all of these pass:
     thread count produces and reports agreement between runs. Anything below about 0.99
     means a user can process a file twice and be told a different story about who said
     what.
+19. Reprocessing a recording while its previous finished page is open in the browser
+    still produces the voice clips and the naming panel (§13.9).
+20. A final call that fills the window to ~97% completes without running out of memory or
+    slowing down, at both the 16 GB and the 8 GB placement (§11.1).
 
 ---
 
@@ -1464,7 +1488,7 @@ The build is done when all of these pass:
 - Any flag from this document that did not exist in the shipped binaries, and what you
   used instead.
 - Which mechanism actually controls thinking in this build (§11.2).
-- Peak VRAM during the LLM stage, and your recommendation for tuning `cpu_ffn_regex`.
+- Peak VRAM during the LLM stage, and your recommendation for tuning `n_cpu_moe`.
 - Measured tokens/second during map calls.
 - Wall time broken down by stage, for both a 4-hour and an 8-hour recording.
 - Diarization time at 4h vs 8h, so the scaling concern in §8 can be assessed.

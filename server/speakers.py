@@ -68,8 +68,13 @@ def folder_for(meeting_name: str) -> Path:
     return config.meeting_dir(meeting_name) / "speaker_samples"
 
 
-def _extract(wav: Path, start: float, duration: float, dest: Path) -> bool:
-    """Cut one clip. MP3 so the browser can play it with no decoder fuss."""
+def _extract(wav: Path, start: float, duration: float, dest: Path, job=None) -> bool:
+    """Cut one clip. MP3 so the browser can play it with no decoder fuss.
+
+    A failure is logged with ffmpeg's own words. It used to be counted in
+    silence, which is how a rerun once produced "0 clips for 15 speakers"
+    with nothing to say why.
+    """
     cmd = [
         str(config.FFMPEG), "-y", "-v", "error",
         "-ss", "%.3f" % max(0.0, start),
@@ -83,9 +88,16 @@ def _extract(wav: Path, start: float, duration: float, dest: Path) -> bool:
             cmd, capture_output=True, env=config.child_env(),
             creationflags=CREATE_NO_WINDOW, timeout=120,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        if job is not None:
+            job.log("samples: could not run ffmpeg for %s: %s" % (dest.name, exc))
         return False
-    return proc.returncode == 0 and dest.exists() and dest.stat().st_size > 0
+    ok = proc.returncode == 0 and dest.exists() and dest.stat().st_size > 0
+    if not ok and job is not None:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        job.log("samples: %s failed: %s" % (dest.name, err[-1][:200] if err else
+                                              "exit code %d" % proc.returncode))
+    return ok
 
 
 def _clip_start(turn: SpeakerTurn) -> float:
@@ -139,6 +151,14 @@ def build_samples(
 
     out_dir = folder_for(meeting_name)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Each run's clips get names of their own. Reprocessing a recording reuses
+    # its meeting folder, and a clip from the previous run can be held open --
+    # a finished page left open in the browser keeps its audio players'
+    # downloads, and so the files, open. On Windows such a file cannot be
+    # overwritten: every clip failed and the naming panel vanished. A new
+    # name never collides; the old files are removed afterwards where they
+    # can be, and left where they cannot.
+    run_tag = re.sub(r"[^0-9a-f]", "", str(getattr(job, "id", "")).lower())[:8]
 
     samples: list[Sample] = []
     for speaker in sorted(speakers):
@@ -159,8 +179,9 @@ def build_samples(
             length = min(turn.words[-1].end - start, MAX_CLIP_S)
             if length < MIN_CLIP_S or _clip_speech_seconds(turn) < MIN_CLIP_S:
                 continue
-            name = "spk%02d_%d.mp3" % (speaker, picked + 1)
-            if not _extract(wav, start, length, out_dir / name):
+            name = ("spk%02d_%d_%s.mp3" % (speaker, picked + 1, run_tag) if run_tag
+                    else "spk%02d_%d.mp3" % (speaker, picked + 1))
+            if not _extract(wav, start, length, out_dir / name, job):
                 continue
             samples.append(
                 Sample(
@@ -178,6 +199,14 @@ def build_samples(
             picked += 1
 
     job.log("samples: %d clips for %d speakers" % (len(samples), len(speakers)))
+    if samples:
+        keep = {s.file for s in samples}
+        for old in out_dir.glob("spk*.mp3"):
+            if old.name not in keep:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass                  # still open somewhere; harmless
     return samples
 
 

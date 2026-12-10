@@ -75,6 +75,11 @@
   }
 
   function show(id, on) { $(id).hidden = !on; }
+  // On the finished page the header's title and tagline make way for Back.
+  function showBack(on) {
+    $("back").hidden = !on;
+    $("head").classList.toggle("finished", on);
+  }
 
   /* ------------------------------------------------------------- reattach */
 
@@ -211,24 +216,17 @@
         sel.value = d.selected || d.recommended;
         $("port").value = ext.port || 9931;
         state.recommended = d.recommended;
-        var gb = d.vram_mb ? (d.vram_mb / 1024).toFixed(1) + " GB" : "unknown";
         var how = { cuda: "NVIDIA", vulkan: "Vulkan", cpu: "the processor" };
-        // Name the model from its own label rather than a hard-coded key:
-        // keys change between releases, and a stale one here once told every
-        // machine the wrong model was selected.
-        var picked = (d.models || []).filter(function (m) {
-          return m.key === d.recommended;
-        })[0];
-        var tier = picked ? String(picked.label) : "a model";
-        var note = "Detected " + (d.device || "a graphics card") + " with " + gb +
-                   " of video memory, so " + tier +
-                   " is selected. You can change it.";
+        // No "Detected <card>, so <model> is selected" line any more: with one
+        // built-in model there is no choice for it to explain (operator's
+        // request, 2026-12-10). Only the backend split below is worth a line.
+        var note = "";
         // Say so when transcription and the language model are not on the same
         // backend -- it is the difference between a 50-minute stage and a
         // 5-hour one, and the user should not have to guess.
         if (d.llm_backend && d.whisper_backend &&
             d.llm_backend !== d.whisper_backend) {
-          note += " Running the language model on " + (how[d.llm_backend] || d.llm_backend) +
+          note = "Running the language model on " + (how[d.llm_backend] || d.llm_backend) +
                   " and transcription on " + (how[d.whisper_backend] || d.whisper_backend) + ".";
         }
         // Kept so switching away from Port and back restores what the
@@ -255,12 +253,14 @@
   function syncPort() {
     var external = $("model").value === "external";
     $("port-field").hidden = !external;
-    $("model-note").textContent = external
+    var text = external
       ? "Sending the work to a language model already running on this " +
         "computer at 127.0.0.1, on the port above. Nothing of ours is " +
         "loaded, so the quality and the speed are whatever that server " +
         "gives. Start it before pressing Process."
       : (state.modelNote || "");
+    $("model-note").textContent = text;
+    $("model-note").hidden = !text;
   }
 
   // Remembered whether or not a recording is ever processed, so that setting
@@ -623,6 +623,7 @@
         show("progress", false);
         show("failed", false);
         show("result", true);
+        showBack(true);
         $("result-title").textContent = title || "Finished";
         $("build-error").hidden = true;
 
@@ -706,6 +707,7 @@
           state.phase = "generate";
           state.tab = btn.dataset.mode;
           show("result", false); show("naming", false); show("another", false);
+          showBack(false);
           show("progress", true);
           $("log").textContent = "";
           state.started = Date.now();
@@ -905,6 +907,9 @@
   });
 
   $("again").addEventListener("click", reset);
+  // The arrow at the top left of the finished page: the same as "Process
+  // Another Meeting" at the bottom, without scrolling past a long document.
+  $("back").addEventListener("click", reset);
   $("retry").addEventListener("click", reset);
 
   function reset() {
@@ -914,6 +919,7 @@
     state.phase = "run"; state.tab = null;
     fileInput.value = "";
     show("result", false); show("failed", false); show("progress", false);
+    showBack(false);
     show("naming", false); show("another", false);
     show("fileinfo", false); show("setup", true);
     loadHistory();

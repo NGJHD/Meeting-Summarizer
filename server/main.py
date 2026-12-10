@@ -763,7 +763,8 @@ async def speaker_sample(meeting: str, filename: str):
     anything is opened: they arrive from the URL, and a name like `..\\..\\`
     would otherwise read anywhere on the disk.
     """
-    if not re.fullmatch(r"spk\d{2}_\d\.mp3", filename):
+    # spk03_2.mp3, or spk03_2_<run>.mp3 since clips are named per run.
+    if not re.fullmatch(r"spk\d{2}_\d(?:_[0-9a-f]{1,16})?\.mp3", filename):
         raise HTTPException(status_code=404, detail="No such sample")
     base = speakers.folder_for(Path(unquote(meeting)).name).resolve()
     path = (base / filename).resolve()

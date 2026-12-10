@@ -25,7 +25,7 @@ now is in `BUILD_NOTES.md` §9au.
 The full zip carries the app, the Python runtime and every inference binary, so step 2
 only has to fetch the models. It needs internet access; nothing after it does.
 
-After that, you can just copy the entire folder (about 28GB with the models) to other machines and it should work.
+After that, you can just copy the entire folder (about 40GB with the models) to other machines and it should work.
 
 Then, double-click `run.bat` and the UI will open ready for you to load your meeting's MP3 recording.
 
@@ -74,6 +74,11 @@ on the card as fit, the rest in system RAM.
 
 If no discrete GPU is detected, CPU will be used instead of the iGPU.
 
+On an RTX 50-series card the first job takes about three minutes longer: the shipped
+llama.cpp is the CUDA 12.4 build, and the NVIDIA driver compiles its kernels for the newer
+card once and caches them. The CUDA 13 build would avoid that, at the price of requiring
+a newer driver than most machines have.
+
 All of this is detected at startup; there is nothing to configure. `bin\` carries one
 folder per backend and the right pair is chosen per engine.
 
@@ -88,9 +93,9 @@ That server stays yours. The app never starts it, never stops it, and never kill
 cancel — so start it before pressing Process, and expect it to hold its video memory for
 the whole job, including while the recording is being transcribed.
 
-The choice is remembered. It is also the only way to run this app without the two
-language models, which are 25 GB of the download: with Port selected, `run.bat` stops
-asking for them.
+The choice is remembered. It is also the only way to run this app without the language
+model, which is 36 GB of the download in two files: with Port selected, `run.bat` stops
+asking for it.
 
 ## Layout
 
@@ -101,7 +106,7 @@ asking for them.
 | `prompts/` | The map / group-reduce / reduce prompts, as plain text |
 | `config.json` | Every tunable. There is deliberately no settings screen |
 | `run.bat` | Preflight checks, port selection, starts the server, opens the browser |
-| `DOWNLOAD_MODELS.bat` | Fetches ~28 GB of models and every per-backend binary. Resumable, size-verified, safe to re-run |
+| `DOWNLOAD_MODELS.bat` | Fetches ~40 GB of models and every per-backend binary. Resumable, size-verified, safe to re-run; replaces a llama.cpp too old for the model |
 
 `bin/`, `models/` and `runtime/` are not in the repository — they are the shipped payload,
 fetched by `DOWNLOAD_MODELS.bat` or copied with the release. The one exception is
@@ -117,9 +122,9 @@ Each release carries two zips, and they are not variants of the same thing.
 | `Meeting-Summariser-vX.Y.Z-full.zip` | ~1.5 GB | **A first install.** The app, the Python runtime, ffmpeg, every inference binary and the four small models — the exact set that was tested |
 | `Meeting-Summariser-vX.Y.Z.zip` | ~190 KB | The update payload — what *Check for updates* downloads |
 
-Three models are too big to ship and are all `DOWNLOAD_MODELS.bat` still has to fetch:
-the two language models, each individually larger than GitHub's 2 GB per-asset limit, and
-Whisper large-v3-turbo, which would take the bundle past it. The four smaller ones — the
+Two models are too big to ship and are all `DOWNLOAD_MODELS.bat` still has to fetch: the
+language model, whose two files (24.7 and 11.5 GB) are each far past GitHub's 2 GB
+per-asset limit, and Whisper large-v3-turbo, which would take the bundle past it. The four smaller ones — the
 voice activity detector, the two speaker models and the word aligner — are in the zip.
 The aligner is the large one of those at 360 MB, but it deflates to 220 MB and the app
 produces visibly worse summaries without it, so it travels.

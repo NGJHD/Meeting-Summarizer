@@ -11,8 +11,16 @@
 
 <main class="shell">
 
-  <header class="head">
+  <header class="head" id="head">
     <div class="head-row">
+      <button id="back" class="back" type="button" hidden
+              aria-label="Back to the start" title="Back to the start">
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+          <path d="M19 12H5M11 6l-6 6 6 6" fill="none" stroke="currentColor"
+                stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Back</span>
+      </button>
       <h1>Meeting Summariser</h1>
       <button id="about-open" class="btn small ghost" type="button">About</button>
     </div>
