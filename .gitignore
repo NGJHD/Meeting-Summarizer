@@ -15,6 +15,12 @@ temp/
 output/
 *.partial
 
+# This machine's settings. The app writes the dropdown choices here, and the
+# defaults live in server/config.py (_DEFAULTS) alone; a missing file just
+# means every default. tools/make_release.py writes the full file into the
+# zips, so an install still gets every setting laid out to edit.
+config.json
+
 # Per-machine timings. Committing them would hand a new machine another
 # machine's measurements, which is exactly what the estimator must not have.
 calibration.json

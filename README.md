@@ -104,7 +104,7 @@ asking for it.
 | `server/` | FastAPI orchestrator — stages, jobs, SSE progress, cancellation |
 | `web/` | Frontend. Plain HTML/CSS/JS, no build step, no npm |
 | `prompts/` | The map / group-reduce / reduce prompts, as plain text |
-| `config.json` | Every tunable. There is deliberately no settings screen |
+| `config.json` | Every tunable. There is deliberately no settings screen. Not in the repository: the defaults live in `server/config.py`, and the release zips carry them written out in full |
 | `run.bat` | Preflight checks, port selection, starts the server, opens the browser |
 | `DOWNLOAD_MODELS.bat` | Fetches ~40 GB of models and every per-backend binary. Resumable, size-verified, safe to re-run; replaces a llama.cpp too old for the model |
 

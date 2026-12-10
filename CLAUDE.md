@@ -263,6 +263,15 @@ itself once it has been copied out of it.
 All tunables live in `config.json`. **There is no settings screen in the UI.** The
 operator edits this file in Notepad; the end user never sees it.
 
+**The defaults live in code, not in the repository's copy of this file.**
+`config._DEFAULTS` is the single source; `config.json` is gitignored, because the app
+writes this machine's dropdown choices into it and a tracked copy was dirty on every
+developer's machine (1.2.0-1.2.2 shipped one developer's Port selection to every fresh
+install). `tools/make_release.py` writes `_DEFAULTS` out in full as the zips'
+`config.json`, so an install still finds every setting laid out to edit. A missing file
+simply means every default, and anything absent from an existing one is merged in from
+`_DEFAULTS` at load.
+
 ```json
 {
   "llm": {

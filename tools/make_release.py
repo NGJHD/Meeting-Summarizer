@@ -80,6 +80,9 @@ def write(target: Path, extras: bool) -> None:
             src = ROOT / rel
             if src.is_file():
                 z.write(src, "%s/%s" % (PREFIX, rel))
+        # Never the working tree's copy: see shipped_config. In the update
+        # payload too, harmlessly -- version.PRESERVE keeps an install's own.
+        z.writestr("%s/config.json" % PREFIX, shipped_config())
         if not extras:
             return
         for folder in BUNDLED_DIRS:
@@ -97,55 +100,27 @@ def write(target: Path, extras: bool) -> None:
             z.write(src, "%s/%s" % (PREFIX, rel))
 
 
-def check_shippable_config() -> None:
-    r"""Refuse to build if config.json carries this machine's local state.
+def shipped_config() -> str:
+    r"""config.json as a fresh install gets it: every setting at its default.
 
-    config.json is tracked -- it is the default a new install gets -- and the
-    app also writes to it: choosing Port in the Model dropdown sets
-    `llm.external` (CLAUDE.md section 13.3). So anyone who runs the app while
-    developing dirties the file, and `git add -A` ships it.
+    config.json is not tracked. It used to be -- it was the template a new
+    install got -- but the app writes to it (the Model and Output dropdowns),
+    so every developer's copy was dirty with that machine's choices, and every
+    default lived twice, here in the file and in config._DEFAULTS, to be kept
+    in step by hand. Twice that went wrong in a release: 1.2.0 through 1.2.2
+    shipped `llm.external.enabled: true` from a developer's Port selection, so
+    every fresh install pointed at a llama-server that was not there.
 
-    That happened. 1.2.0 through 1.2.2 shipped `external.enabled: true`, so
-    every fresh install defaulted to a llama-server on port 9931 that was not
-    running on that machine, and failed only after transcription and
-    diarization had already been paid for. Existing installs were spared purely
-    because version.PRESERVE keeps config.json across an update.
-
-    This fails the build rather than quietly normalising the file: the working
-    tree and the zip should not disagree about what was shipped.
+    Now _DEFAULTS is the only copy, and the zips carry it written out in full,
+    so whoever runs the machine still finds every setting laid out to edit. The
+    working tree's own config.json, whatever it holds, is never shipped.
     """
-    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-    external = (cfg.get("llm") or {}).get("external") or {}
-    if external.get("enabled"):
-        raise SystemExit(
-            "config.json has llm.external.enabled = true. "
-            "That is this machine's Port selection, not a shippable "
-            "default. Set it to false, or pick High or Low Quality in the "
-            "app, then rebuild."
-        )
-    # The Output dropdown is the second thing the UI writes here, and it
-    # dirties the file the same way -- but this one is reset rather than
-    # refused. llm.external.enabled shipped wrong breaks a fresh install an
-    # hour into a job (9am); ui.mode shipped wrong preselects a dropdown the
-    # user can change, and failing the build over that would stop a release
-    # every time somebody tested Minutes. Section 13.2 has the default at
-    # "Summary & Minutes", so it is set back here.
-    #
-    # The file on disk is what changes, not just the copy in the zip: the
-    # working tree and the zip should not disagree about what was shipped.
-    # Said out loud, because a build that silently edits tracked files is
-    # worse than one that refuses.
-    mode = (cfg.get("ui") or {}).get("mode", "both")
-    if mode != "both":
-        cfg.setdefault("ui", {})["mode"] = "both"
-        (ROOT / "config.json").write_text(
-            json.dumps(cfg, indent=2) + '\n', encoding="utf-8")
-        print("config.json: ui.mode was %r, reset to \"both\" for the release"
-              % mode)
+    from server import config
+
+    return json.dumps(config._DEFAULTS, indent=2) + "\n"
 
 
 def main() -> None:
-    check_shippable_config()
     v = version.APP_VERSION
     out = ROOT.parent
     plain = out / ("%s-v%s.zip" % (PREFIX, v))
