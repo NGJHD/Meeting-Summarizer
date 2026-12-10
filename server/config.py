@@ -201,12 +201,21 @@ REQUIRED_FILES = [
 _DEFAULTS = {
     "llm": {
         "model": "auto",
-        "ctx_size": 32768,
-        # "auto" = detected per machine (hardware.placement): the FFN split on
-        # a dedicated GPU, the processor on unified memory. An explicit number
-        # or regex overrides; "" means omit the flag and let llama.cpp fit it.
+        # 65536 since Qwen4 (BUILD_NOTES 9az): its documents are long enough
+        # that notes + a 24000-token answer no longer fit in 32k. Only 10 of
+        # its 40 blocks keep a KV cache, so the window is cheap.
+        "ctx_size": 65536,
+        # "auto" = detected per machine (hardware.placement): for Qwen4, as
+        # many layers' routed experts on the card as fit and the rest in RAM;
+        # the processor on unified memory. An explicit number or regex
+        # overrides; "" means omit the flag and let llama.cpp fit it.
         "gpu_layers": "auto",
         "cpu_ffn_regex": "auto",
+        # Qwen4 only: how many layers' routed experts stay in system RAM
+        # (--n-cpu-moe). "auto" computes it from the card's VRAM; a number
+        # pins it. Too low does not fail on Windows -- it runs ten times
+        # slower -- so lower it only while watching the speed.
+        "n_cpu_moe": "auto",
         "cache_type_k": "q8_0",
         "cache_type_v": "q8_0",
         # "auto" omits --threads and lets llama.cpp use the physical
@@ -218,10 +227,10 @@ _DEFAULTS = {
         "startup_timeout_s": 180,
         "idle_timeout_s": 300,
         # Speculative decoding. "auto" turns on the model's own
-        # multi-token-prediction layer (blk.64.nextn.*) when the weights fit
-        # without an FFN offload, and leaves it off when they do not -- the
-        # draft context costs ~700 MiB and is not worth buying with more
-        # offload. "" forces it off, "draft-mtp" forces it on.
+        # multi-token-prediction layer: always on Qwen4, and on the dense
+        # Qwen3.8 only when its weights fit without an FFN offload (there the
+        # draft context costs ~700 MiB that would have to come out of the
+        # offload). "" forces it off, "draft-mtp" forces it on.
         "spec_type": "auto",
         # Talk to a llama-server somebody else is already running instead of
         # launching our own. Chosen from the Model dropdown ("Port"), which is
@@ -231,16 +240,19 @@ _DEFAULTS = {
     "chunking": {
         "target_tokens": 10000,
         "overlap_tokens": 400,
-        "max_map_output_tokens": 4500,
+        "max_map_output_tokens": 8000,
         "group_reduce_threshold": 8,
         "group_size": 5,
-        "max_group_output_tokens": 2500,
+        "max_group_output_tokens": 5000,
     },
     "thinking": {
         "map": False,
         "group_reduce": False,
         "reduce": True,
-        "reduce_effort": "medium",
+        # Qwen4's own default. Translated per model (hardware.effort_for):
+        # "medium" is an HTTP 500 on Qwen4 and becomes "high"; "high" becomes
+        # "medium" on Qwen3.8.
+        "reduce_effort": "high",
         # Ceiling on thinking tokens for the final reduce, so reasoning cannot
         # eat the whole of max_tokens and leave no document behind. 0 means
         # unrestricted, which is llama.cpp's own default.
@@ -476,12 +488,13 @@ def missing_files() -> list[Path]:
         requested = cfg["llm"]["model"]
         if requested in ("auto", "", None):
             # At least one, not all of them. The update payload carries no
-            # `models\`, so a copy updating from 1.0.x has Q4_K_M and no
-            # UD-IQ4_XS; demanding the file the updater cannot deliver would
-            # stop it starting. Any language model on disk is enough to run,
-            # and the dropdown marks the rest "(not downloaded)".
+            # `models\`, so a copy updating from 1.4 has Qwen3.8 and no
+            # Qwen4; demanding files the code update cannot deliver would stop
+            # it starting. Any language model on disk is enough to run, and
+            # the front page offers the download.
             if not hardware.any_model_present():
-                wanted = [hardware.model_path(m["key"]) for m in hardware.MODELS]
+                wanted = [p for m in hardware.MODELS
+                          for p in hardware.model_files(m["key"])]
             else:
                 wanted = []
         else:

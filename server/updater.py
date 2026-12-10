@@ -260,52 +260,121 @@ EXTRA_MODELS = (
 
 
 def offered_language_models() -> list:
-    r"""Every shipped language model this install does not have.
+    r"""Every file of every shipped language model this install does not have.
 
-    **Both**, not just the one this machine would pick. The folder is portable
-    by design (CLAUDE.md section 16: copy it to another drive and it works), so
-    the machine that downloads is often not the machine that runs -- somebody
-    fetches it on a laptop and copies it to an on-prem box with a far better
-    card. Offering only what the *downloading* machine needs quietly strips the
-    folder of the model the destination wanted, and that is why
-    DOWNLOAD_MODELS.bat fetches both rather than choosing.
+    Not just what this machine would pick: the folder is portable by design
+    (CLAUDE.md section 16), so the machine that downloads is often not the
+    machine that runs. One entry per *file* -- Qwen4 is two -- grouped under one
+    component so the notice names one missing thing.
 
     Never in EXTRA_MODELS. Those are fetched automatically during an update,
-    which is right for 360 MB and completely wrong for 25 GB: an update must
+    which is right for 360 MB and completely wrong for 36 GB: an update must
     never silently become a download that size. These are only ever offered,
     with the size stated, behind a button.
 
     The candidates are the shipped models -- NOT hardware.choose_key(), which
     answers "what will this run?" from what is on disk, so an install carrying
-    the legacy Q4_K_M is told nothing is missing and never hears about the
-    model that is 3.4x faster (BUILD_NOTES 9z).
+    a legacy Qwen3.8 file would be told nothing is missing.
     """
     from . import hardware
 
     out = []
     try:
         for model in hardware.MODELS:
-            if not model.get("url"):
-                continue
-            path = hardware.model_path(model["key"])
-            try:
-                if path.exists() and path.stat().st_size >= model.get("min_size", 0):
-                    continue
-            except OSError:
-                pass
-            out.append({
-                "path": str(path.relative_to(config.ROOT)).replace("\\", "/"),
-                "component": model["label"].split(":")[0].strip() + " language model",
-                "label": model["label"],
-                "reason": "the app falls back to whatever model it already has, "
-                          "which may be slower or lower quality",
-                "url": model["url"],
-                "min_size": model.get("min_size", 0),
-                "size_hint": int(model.get("size_gb", 0) * 1_000_000_000),
-            })
+            for f in model.get("files", []):
+                path = config.MODELS / f["file"]
+                try:
+                    if path.exists() and path.stat().st_size >= f.get("min_size", 0):
+                        continue
+                except OSError:
+                    pass
+                out.append({
+                    "path": str(path.relative_to(config.ROOT)).replace("\\", "/"),
+                    "component": "Language model (%s)" % model["label"],
+                    "label": f["file"],
+                    "reason": "the app falls back to whatever model it already "
+                              "has, which writes noticeably weaker summaries",
+                    "url": f["url"],
+                    "min_size": f.get("min_size", 0),
+                    "size_hint": int(f.get("size") or 0),
+                })
     except Exception:  # noqa: BLE001 - never break the page over this
         return []
     return out
+
+
+# The llama.cpp build the shipped model needs, per backend. Same release and
+# same assets as DOWNLOAD_MODELS.bat. CUDA 12.4 rather than 13.5 on purpose:
+# it reuses the CUDA 12 runtime already in bin\ and asks nothing new of the
+# display driver (BUILD_NOTES 9az).
+LLAMA_RELEASE = "b13083"
+_LLAMA_URL = ("https://github.com/ggml-org/llama.cpp/releases/download/"
+              "{tag}/llama-{tag}-bin-win-{asset}.zip")
+ENGINES = (
+    ("cuda", "cuda-12.4-x64", 370_000_000, 376_892_152),
+    ("vulkan", "vulkan-x64", 35_000_000, 38_726_315),
+    ("cpu", "cpu-x64", 20_000_000, 25_643_868),
+)
+
+
+def offered_engines() -> list:
+    r"""llama.cpp builds too old for the shipped model.
+
+    The code update carries no binaries, so an install arriving here from 1.4
+    still has a llama.cpp that predates Qwen4's architecture and cannot load
+    it. Every backend is offered, not just this machine's, for the same
+    portability reason as the models. A backend folder that is absent is left
+    alone: that is a packaging choice, not an old build.
+    """
+    from . import hardware
+
+    need = max(int(m.get("min_build") or 0) for m in hardware.MODELS)
+    out = []
+    for backend, asset, min_size, size in ENGINES:
+        exe = config.llama_server_path(backend)
+        if not exe.exists():
+            continue
+        have = hardware.llama_build(backend)
+        if have and have >= need:
+            continue
+        out.append({
+            "path": str(exe.parent.relative_to(config.ROOT)).replace("\\", "/"),
+            "kind": "engine",
+            "component": "Language model engine",
+            "label": "llama.cpp %s for %s" % (LLAMA_RELEASE, backend),
+            "reason": "the version this install has cannot run the new model",
+            "url": _LLAMA_URL.format(tag=LLAMA_RELEASE, asset=asset),
+            "min_size": min_size,
+            "size_hint": size,
+        })
+    return out
+
+
+def _install_engine(zip_path: Path, folder: Path) -> None:
+    """Replace one backend folder with the unpacked zip, all or nothing.
+
+    Unpacked beside it first and swapped by rename, so a failure at any point
+    leaves the old engine in place and working. Nothing of ours is running it:
+    llama-server lives only for the length of a job.
+    """
+    fresh = folder.with_name(folder.name + ".new")
+    old = folder.with_name(folder.name + ".old")
+    for leftover in (fresh, old):
+        shutil.rmtree(leftover, ignore_errors=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        _safe_extract(zf, fresh)
+    if not (fresh / "llama-server.exe").exists():
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise RuntimeError("the engine download has no llama-server.exe")
+    if folder.exists():
+        folder.rename(old)
+    try:
+        fresh.rename(folder)
+    except OSError:
+        if old.exists() and not folder.exists():
+            old.rename(folder)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
 
 
 def missing_models() -> list:
@@ -352,10 +421,18 @@ def fetch_models(items: list) -> list:
              downloaded=0, total=m.get("size_hint") or 0)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
+            if m.get("kind") == "engine":
+                partial = target.with_name(target.name + ".zip.partial")
             _download(m["url"], partial, m.get("size_hint") or 0)
             if partial.stat().st_size < m["min_size"]:
                 raise RuntimeError("file is smaller than expected")
-            partial.replace(target)
+            if m.get("kind") == "engine":
+                _install_engine(partial, target)
+                partial.unlink()
+                from . import hardware
+                hardware.forget_builds()
+            else:
+                partial.replace(target)
         except Exception as exc:  # noqa: BLE001 - an optional model
             if _cancel.is_set():
                 raise

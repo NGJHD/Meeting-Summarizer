@@ -340,10 +340,12 @@ async def components() -> dict:
     """
     missing = list(updater.missing_models())
     # The language model this machine should have, if it lacks it. An install
-    # updating from 1.0.x keeps the Q4_K_M it downloaded and never receives
-    # UD-IQ4_XS, because the update payload carries no models -- it runs, about
-    # 3.4x slower, and nothing says why.
+    # updating from 1.4 keeps the Qwen3.8 it downloaded and never receives
+    # Qwen4, because the update payload carries no models -- it runs on the
+    # older model, and nothing says why.
     missing.extend(updater.offered_language_models())
+    # And the engine to run it: the code update carries no binaries.
+    missing.extend(updater.offered_engines())
 
     # Grouped by capability, not by file: two files that make one feature work
     # should read as one missing thing.
@@ -370,8 +372,16 @@ async def components_fetch() -> dict:
     """
     missing = list(updater.missing_models())
     missing.extend(updater.offered_language_models())
+    # And the engine to run it: the code update carries no binaries.
+    missing.extend(updater.offered_engines())
     if not missing:
         return {"ok": True, "nothing": True}
+    if jobs.active() is not None and any(m.get("kind") == "engine" for m in missing):
+        # The engine folder is swapped in place, and a job may be running it.
+        return JSONResponse(
+            {"error": "A recording is still being processed. Let it finish first."},
+            status_code=409,
+        )
     if updater.state().get("phase") == "downloading":
         return {"ok": True, "already": True}
 
@@ -552,7 +562,10 @@ async def upload(request: Request):
             # "external" included: a server on a port is timed like any other
             # model once it has completed a run, and until then the UI says
             # "not known yet" for it exactly as it does for a new card.
-            for key in list(hardware.BY_KEY) + [llm.EXTERNAL]
+            # Only models the dropdown lists: a legacy key with no file
+            # behind it has nothing to estimate.
+            for key in [m["key"] for m in hardware.available_models()]
+                        + [llm.EXTERNAL]
         },
     }
 

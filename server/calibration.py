@@ -52,12 +52,18 @@ _SHARED_RATES = {
     "group_reduce": 1.0,
 }
 
+#
+# Qwen4 UD-Q4_K_XL is priced from single-call probes on the same card with 22
+# layers' experts in RAM (BUILD_NOTES 9az): a 10k-token map prompt at ~275
+# tok/s plus ~2.5k tokens of notes at ~46 tok/s is ~90 s per chunk, and an hour
+# of audio is ~1.3 chunks. Not yet replaced by a whole-job measurement.
 _LLM_RATES = {
+    "q4_k_xl": {"map": 120.0, "reduce": 100.0},
     "iq4_xs":  {"map": 56.0,  "reduce": 41.0},
     "iq3_xxs": {"map": 650.0, "reduce": 450.0},
 }
 
-DEFAULT_MODEL = "iq4_xs"
+DEFAULT_MODEL = "q4_k_xl"
 
 
 def _key(model_key: str = "") -> str:

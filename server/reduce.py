@@ -25,16 +25,28 @@ PLACEHOLDER = "_(This section of the recording could not be summarised.)_"
 # document, which is worse than the empty-completion failure the thinking
 # budget exists to prevent.
 #
-# 12000 leaves the 4000-token thinking budget intact and gives the document
-# 8000 against a measured worst case of 4158. It costs nothing on our own
-# context -- 7997 prompt + 12000 + 2000 = 21997 against 32768 -- and only
-# makes _fit_for_final tier earlier on a small external one, which is the
-# correct conservative behaviour there (BUILD_NOTES section 9x).
-REDUCE_MAX_TOKENS = 12000
+# 12000 left the 4000-token thinking budget intact and gave Qwen3.8's document
+# 8000 against a measured worst case of 4158 (BUILD_NOTES section 9x).
+#
+# Qwen4 writes about twice as much. On a 2h12m meeting with 15.8k tokens of
+# notes, both documents used the whole 4000 of thinking and then hit 12000:
+# the summary at 7977 document tokens, the minutes at 7150, each ending
+# mid-sentence (9az). 24000 gives the document 20000, 2.5x that. It needs the
+# 65536 context: 5 hours of notes (~25k) + 24000 + 2000 is ~51k.
+# The *reservation* for the final call -- see _final_max_tokens, which then
+# grants it everything left in the window.
+REDUCE_MAX_TOKENS = 24000
 
-# The ceiling for a server we did not start. 12000 is only safe because we pass
-# --reasoning-budget 4000 to our own, so thinking cannot eat more than a third
-# of it. On an external server we cannot set that flag and there is no
+# Appended to a final document that ran into the limit, so the reader is told
+# rather than left to notice that the last section stops mid-sentence.
+TRUNCATED_NOTE = (
+    "---\n\n*This document reached the length limit and ends early. Nothing "
+    "is missing from the transcript.*"
+)
+
+# The ceiling for a server we did not start. Our own cap is only safe because
+# we pass --reasoning-budget 4000 to our own, so thinking cannot eat more than
+# a sixth of it. On an external server we cannot set that flag and there is no
 # per-request equivalent (section 11.2), so a model left on its default
 # unlimited budget can spend the entire allowance reasoning and return
 # finish_reason=length with empty content. The retry degrades to thinking-off
@@ -45,19 +57,32 @@ REDUCE_MAX_TOKENS = 12000
 # for a long think *and* a whole document rather than making them compete. The
 # cap is not the context: an unbounded think against an 80k window would
 # generate for an hour before anyone found out.
-REDUCE_MAX_TOKENS_EXTERNAL = 24000
+REDUCE_MAX_TOKENS_EXTERNAL = 32000
 
 
 def _final_max_tokens(server: llm.LlamaServer, prompt_tokens: int) -> int:
     """The final reduce's output allowance, which thinking shares.
 
-    Unchanged at REDUCE_MAX_TOKENS on our own server: we set the thinking
-    budget there, and 12000 is measured-sufficient (BUILD_NOTES section 9x).
-    On an external one we control neither, so spend spare context on headroom.
+    Two numbers, deliberately different. REDUCE_MAX_TOKENS is the
+    *reservation*: _fit_for_final holds the notes to whatever leaves that much
+    room, so it decides whether another consolidation tier is needed. What the
+    call is actually allowed is **everything left in the window**. A
+    reservation sized to the longest document anyone might write would force
+    extra tiers -- and lose detail -- on every long meeting for room that is
+    rarely used; an allowance no bigger than the reservation cuts documents
+    off while the window still has space. On 64k that is ~47k for a 2h12m
+    meeting's notes and ~38k at five hours (BUILD_NOTES 9az).
+
+    The cost is a model stuck repeating itself, which now runs to the end of
+    the window -- ~15 minutes at 46 tok/s -- before the truncation marker
+    catches it. Thinking stays capped by --reasoning-budget either way.
+
+    On an external server thinking is not capped by us, so the allowance stays
+    bounded at REDUCE_MAX_TOKENS_EXTERNAL.
     """
-    if not server.external:
-        return REDUCE_MAX_TOKENS
     room = server.ctx_size - prompt_tokens - 2000      # what chunker.fits allows
+    if not server.external:
+        return max(REDUCE_MAX_TOKENS, room)
     return max(REDUCE_MAX_TOKENS, min(REDUCE_MAX_TOKENS_EXTERNAL, room))
 
 
@@ -74,11 +99,11 @@ def _guard(job: Job, server: llm.LlamaServer, prompt: str, max_out: int, cfg: di
         # too large to consolidate; on a server somebody else started with a
         # small context it is not, and telling the user to shorten the meeting
         # would send them to fix the wrong thing.
-        if server.external and ctx < int(cfg["llm"].get("ctx_size", 32768)):
+        if server.external and ctx < int(cfg["llm"].get("ctx_size", 65536)):
             message = (
                 "The language model on port %d was started with too small a "
                 "context window for a recording this long. Restart it with a "
-                "larger one, or choose High Quality or Low Quality instead. "
+                "larger one, or choose the built-in model instead. "
                 "The full transcript was still saved." % server.port
             )
         else:
@@ -95,7 +120,7 @@ def _guard(job: Job, server: llm.LlamaServer, prompt: str, max_out: int, cfg: di
 def run_map(job: Job, server: llm.LlamaServer, chunks: list[Chunk], cfg: dict) -> list[str]:
     """One call per chunk. Thinking off: this is mechanical extraction."""
     template = llm.load_prompt("map")
-    max_out = int(cfg["chunking"].get("max_map_output_tokens", 4500))
+    max_out = int(cfg["chunking"].get("max_map_output_tokens", 8000))
     think = bool(cfg["thinking"].get("map", False))
     # How long one map call is expected to take here, so the bar can move
     # inside it rather than only between chunks.
@@ -146,6 +171,10 @@ def run_map(job: Job, server: llm.LlamaServer, chunks: list[Chunk], cfg: dict) -
             text = server.chat(prompt, max_out, thinking=think, progress=within,
                                expect_seconds=per_call, expect_tokens=exp_tokens,
                                stage="map")
+            if server.last_finish == "length":
+                job.log("map: the notes for part %d hit the %d-token cap and lose "
+                        "their last headings (chunking.max_map_output_tokens)"
+                        % (chunk.index, max_out))
         except Cancelled:
             raise
         except JobError as exc:
@@ -230,6 +259,10 @@ def run_group_reduce(
                 text = server.chat(prompt, max_out, thinking=think, progress=within,
                                    expect_seconds=per_call, expect_tokens=exp_tokens,
                                    stage="group_reduce")
+                if server.last_finish == "length":
+                    job.log("group reduce: section %d hit the %d-token cap and "
+                            "lost its end (chunking.max_group_output_tokens)"
+                            % (i, max_out))
             except Cancelled:
                 raise
             except JobError as exc:
@@ -259,7 +292,7 @@ def run_final_reduce(
     name = "reduce_minutes" if mode == "minutes" else "reduce_summary"
     template = llm.load_prompt(name)
     think = bool(cfg["thinking"].get("reduce", True))
-    effort = str(cfg["thinking"].get("reduce_effort", "medium"))
+    effort = str(cfg["thinking"].get("reduce_effort", "high"))
     max_out = REDUCE_MAX_TOKENS
 
     label = "minutes" if mode == "minutes" else "summary"
@@ -279,7 +312,7 @@ def run_final_reduce(
     max_out = _final_max_tokens(server, n)
     _guard(job, server, prompt, max_out, cfg, n=n)
     job.log("reduce: %d prompt tokens, max_tokens=%d, thinking=%s effort=%s"
-            % (n, max_out, think, effort))
+            % (n, max_out, think, server.effort(effort) if think else "-"))
     def within(frac: float) -> None:
         job.set_progress("reduce", (index + frac) / total)
 
@@ -291,6 +324,13 @@ def run_final_reduce(
         expect_seconds=exp_tokens / max(tok_s, 0.05), expect_tokens=exp_tokens,
         stage="reduce",
     )
+    if server.last_finish == "length":
+        # Saved anyway -- the first 20,000 tokens of a document are worth
+        # keeping -- but never again in silence: a 2h12m summary once ended
+        # mid-sentence at the old 12,000 cap with nothing to say so.
+        job.log("reduce: WARNING the %s reached the %d-token limit and is cut "
+                "off at the end" % (label, max_out))
+        text = text.rstrip() + "\n\n" + TRUNCATED_NOTE
     job.set_progress("reduce", (index + 1) / total)
     return text
 

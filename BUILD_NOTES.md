@@ -3909,6 +3909,216 @@ chunks (~4 hours) the final prompt + 12,000 + 2,000 exceeds 32,768 and `_fit_for
 adds a group tier. That is the existing guard doing its job, not a failure; it adds a few
 minutes to very long meetings.
 
+## 9az. Qwen4-35B-A3B replaces Qwen3.8-27B, and one model now serves every card
+
+The operator retired Qwen3.8 after another session compared the two models' summaries of
+the same meetings, and chose Unsloth's **UD-Q4_K_XL** of Qwen4-35B-A3B over its UD-IQ4_XS
+on how the documents read (published KLD against BF16: 0.0375 against 0.0532). That
+comparison was the reduce prompt over raw transcripts, not this app's pipeline; the
+whole-job run below is the first through map → reduce.
+
+### What is different about this model
+
+- **Mixture of experts**: 35B parameters, ~3B active per token, 41 blocks (block 40 is the
+  MTP head). Shard 1 is 23.0 GiB: **2.57 GiB** of attention, shared expert, router and
+  embeddings, and **20.44 GiB of routed experts**, 0.45-0.55 GiB per layer (read from the
+  GGUF's tensor table).
+- **Two files.** Shard 2 is a 10.7 GiB per-layer n-gram table, byte-identical across the
+  UD quants. llama.cpp opens it from beside shard 1. It is a lookup, so it is kept off the
+  card (`-ot per_layer_token_embd=CPU`), and llama.cpp's default lazy mode reads its rows
+  from disk on demand: it needs neither VRAM nor resident RAM.
+- **Needs llama.cpp b13077 or later**; earlier builds load the file but drop the MTP
+  head, and builds as old as the one shipped (b10797 / b10852) cannot load it at all.
+  `bin\llama-*` moved to **b13083**.
+- **Reasoning effort names changed**: `xhigh / high / low / off`. `medium` -- what
+  config.json sent -- raises in the template and comes back as HTTP 500.
+
+### Placement on one 16 GB card (the open question the comparison left)
+
+RTX 5060 Ti 16 GB alone (the second card hidden with `CUDA_VISIBLE_DEVICES`), Ryzen 9
+3900X, 64 GB RAM, b13083, ctx 32768, q8_0 KV, MTP with `--spec-draft-n-max 2` and a q8_0
+draft cache, `-b 2048 -ub 1024`, no projector. One 11,392-token prompt, then 512 tokens,
+thinking off:
+
+| experts in RAM (`--n-cpu-moe`) | VRAM peak | prompt tok/s | generation tok/s |
+|---|---|---|---|
+| all 41 | 4.7 GB | 138-145 | 28-29 |
+| 22 | 15.2 GB | 265-277 | 46 |
+| 20 | 15.9 GB | 234 | 43 |
+| 17 | overflow | 22 | 3 |
+
+**22 is the best and 20 is already worse**, though it loads and answers: at 15.9 GB of a
+16.3 GB card something is being paged. At 17 the driver's **sysmem fallback** paged device
+memory into system RAM: no out-of-memory, no error, nothing in the log, ten times slower.
+The other session saw only loud failures in its sweeps -- cudaMalloc at load or cuBLAS at
+the first prompt -- so which you get depends on how far over the line the placement is.
+On a user's machine the silent version is the dangerous one, and it is why
+`MOE_RESERVE_MIB` is 1.5 GiB: one layer too few costs ~2%, one too many can cost 90%.
+
+The constants in `hardware.py` come from this table: a fixed ~4.3 GiB at 32k (everything
+except routed experts, plus KV, compute and draft buffers) and ~550 MiB per layer of
+experts on the card.
+
+**At 64k the fixed part is ~870 MiB larger** (KV for the 10 attention blocks and the MTP
+head, and the compute buffers): 22 layers in RAM loaded at 15.7 GB and reached 15.95 GB
+with a 47k-token prompt -- the edge where paging starts. So the fixed cost is charged per
+token of context (`moe_fixed_mib`: 3430 MiB + 0.0266 MiB per token), which gives **24 in
+RAM on a 16 GB card at 64k and 39 on an 8 GB card**.
+
+Then each placement with the window filled to 97% -- a 57,870-token prompt and 6,000
+generated tokens with end-of-text ignored, 63,870 of 65,536:
+
+| placement | VRAM peak | prompt tok/s | generation tok/s, start → end | physical RAM |
+|---|---|---|---|---|
+| 16 GB card, 24 in RAM | 15.0 GB | 257-275 | 39 → 45-47.6 | 14.2 GB |
+| 8 GB card, 39 in RAM | 6.6 GB | 159-163 | → 33.4-36.6 | 23.1 GB |
+
+No crash, and no slowdown as the window fills: generation in the last thousand tokens ran
+at the same rate as the first. The 6.6 GB includes ~0.5 GB the desktop holds on this card.
+
+### RAM: committed is not resident
+
+Process private bytes *rose* as experts moved to the card (6.4 GB → 16.8 GB at 22). That
+is commit, not RAM: Windows charges commit for device allocations, which it can page.
+Measured with system-wide Available and Committed around one load and one request:
+
+| | Available fell by | Committed rose by |
+|---|---|---|
+| mmap (default), all experts in RAM | 24.1 GB | 4.2 GB |
+| mmap, 22 in RAM | 24.7 GB | 17.0 GB |
+| `--load-mode none`, all in RAM | **22.6 GB** | 28.0 GB |
+| `--load-mode none`, 22 in RAM | **12.4 GB** | 27.9 GB |
+
+With mmap, Available is misleading: the mapped pages of tensors that went to the card stay
+in the working set until something else needs the memory. `--load-mode none` takes them
+out of the picture, so its column is the real need: **~12.4 GB with a 16 GB card, ~22.6 GB
+with every expert in RAM** at 32k after one short request, and **14.2 GB / 23.1 GB** at 64k
+with the window full (table above). On a 32 GB machine that leaves ~17 GB with a 16 GB
+card and ~9 GB with an 8 GB one -- enough for Windows (~3-4 GB) and the app's own process
+(~0.5 GB), tight with a browser full of tabs. Commit (~28 GB) is RAM plus page file; a normal system-managed page file carries
+it. The app keeps mmap, which is ~4% slower at reading prompts but degrades under memory
+pressure instead of refusing to start.
+
+### CUDA 12.4, not 13.5
+
+The other session tested the CUDA 13.5 build. This app ships the **CUDA 12.4** asset of
+the same release: it shares the CUDA 12 runtime whisper already uses, and asks nothing new
+of the display driver. Once warm it measured the same (268 / 43 tok/s against 277 / 46,
+within draft-acceptance noise). The cost is one-off: CUDA 12.4 predates Blackwell, so the
+driver compiles the kernels from PTX the first time -- **about three minutes on the first
+job** on a 5060 Ti, then cached by the driver.
+
+### What changed in the app
+
+- `hardware.MODELS` is one entry with both files, `min_build` 13077, `moe_layers` 41 and
+  its effort vocabulary. The three Qwen3.8 files are `LEGACY_MODELS`: listed `(older)` and
+  selectable only while present, never downloaded. An install updated through the in-app
+  updater gets code but no binaries and no weights, and must keep running on what it has.
+- `hardware.placement` returns `--n-cpu-moe` as a third value; `moe_placement` computes
+  it. `choose_key` prefers the first model that is present **and loadable by this
+  machine's llama.cpp build** (`llama_build` parses `--version`).
+- `llm.command` passes `--fit off` whenever it places the model itself (b13083's fitter
+  refuses to run beside `-ngl` / `-ot`), `-b 2048 -ub 1024` for the MoE model (with
+  experts in RAM a bigger micro-batch amortises their trip over PCIe: 2.4x on prompts),
+  and keeps MTP on while experts are in RAM.
+- `effort_for` translates `thinking.reduce_effort` per model; the default is now `high`.
+  On a server on a port, the family is read from the served model's file name; unknown
+  means no effort is sent at all.
+- Several NVIDIA cards: llama-server is pinned to the largest with
+  `CUDA_VISIBLE_DEVICES`. Detection also read only the *first* card's VRAM before, which
+  on a two-card machine may be the smaller one.
+- The updater's front-page offer now lists both shards and, where a backend's llama.cpp
+  is older than the model needs, the engine itself: downloaded, unpacked beside the old
+  folder, swapped by rename. Refused while a job runs. `DOWNLOAD_MODELS.bat` replaces an
+  old build instead of skipping the folder.
+- No Low Quality entry. On an 8 GB card the same file runs with every expert in RAM at
+  roughly 60% of the 16 GB speed, which is a better trade than a 2-bit quant: §11.1's rule
+  that sub-4-bit quants mangle names and figures applies to this model too.
+
+### The documents outgrew 12,000 tokens
+
+The first whole job, a 2h12m meeting in Summary & Minutes mode at the old limits (32k
+context, final `max_tokens` 12000, map cap 4500):
+
+| call | output tokens | thinking | time |
+|---|---|---|---|
+| map 1-4 | 3,185 / **4,500** / 3,465 / 3,678 | off | 112-134 s each |
+| summary (15,789-token prompt) | **7,977** | ~4,000 (13,777 chars) | 314 s |
+| minutes (15,767-token prompt) | **7,150** | ~4,000 (13,200 chars) | 288 s |
+
+**Both documents were cut off mid-sentence**, and the app saved them without a word. In
+each, thinking used the whole 4,000 budget and the document took the rest of 12,000. Map
+note 2 hit its 4,500 cap partway through its last heading, Speaker Evidence. Qwen3.8's
+notes on chunks of the same size ran 585-3,937 tokens (§9ay); Qwen4's ran 3,185-4,500.
+
+The other session's raw-transcript runs agree on the size: Qwen4's documents were ~6,200-
+8,500 tokens on 40-48k-token transcripts, against Qwen3.8's ~2,300-5,000 words.
+
+**What changed:**
+
+- `llm.ctx_size` 32768 → **65536**, the placement charging for it as above.
+- The final call: **24,000 is a reservation, not a limit.** `_fit_for_final` consolidates
+  the notes until they leave 24,000 of room; the call itself is then granted everything
+  left in the window (`ctx - prompt - 2000`): ~47.7k after this meeting's notes, ~38k
+  after five hours'. A reservation as large as the longest possible document would force
+  extra group-reduce tiers -- and lose detail -- on every long meeting, for room seldom
+  used. The cost is a model stuck in a loop, which now runs to the end of the window
+  (~15 minutes) before stopping. A server on a port stays bounded at 32,000, since its
+  thinking is not ours to cap.
+- `max_map_output_tokens` 4500 → **8000** (6000 first; see the 4h21m job below);
+  `max_group_output_tokens` 2500 → **5000**.
+- **Truncation is never silent again.** `LlamaServer.last_finish` records how each call
+  ended. A map note or group section that hits its cap is logged; a final document that
+  does is logged and ends with *"This document reached the length limit and ends early.
+  Nothing is missing from the transcript."*
+
+Consequence for Port: a server started with a small context (16k) can no longer fit the
+24,000 reservation, and the job says its context is too small rather than writing a
+document it would have to cut short.
+
+### Whole jobs
+
+2h12m (old limits, above): convert and transcribe 4 min, forced alignment 8.5 min,
+diarization 24 min (the critical path; CPU), language model 18 min -- load 9 s, map 8 min,
+summary 5.2 min, minutes 4.8 min. 42 minutes in all.
+
+4h21m, Summary & Minutes, at 64k with the expanding allowance and a 6000 map cap. 87
+minutes from upload to both documents:
+
+| stage | time |
+|---|---|
+| convert | 14 s |
+| whisper (GPU) | 7.6 min |
+| forced alignment (CPU, beside diarization) | 17.6 min |
+| diarization (CPU) -- the critical path | 57 min |
+| language model: load + 6 map calls | 15 min |
+| summary / minutes | 7.1 min each |
+
+| map note | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| tokens | 4,247 | **6,000** | 4,451 | 4,907 | 5,071 | **6,000** |
+
+| document | prompt (notes) | allowed | thinking | document | finish |
+|---|---|---|---|---|---|
+| summary | 31,696 | 31,840 | ~4,000 | **10,638** | stop |
+| minutes | 31,674 | 31,862 | ~3,500 | **11,076** | stop |
+
+Both documents finished on their own, at ~14.6k tokens each with their thinking: **the old
+12,000 would have cut both**, and the 24,000 reservation alone would have been enough with
+room to spare. Each used about a third of what the window offered.
+
+Notes 2 and 6 hit the 6000 cap. Neither was a loop -- each had reached all five headings
+and stopped inside the last, Speaker Evidence, and no 8-word phrase occurred more than
+twice in either -- so those chunks were dense, not stuck. **The map cap is now 8000.** A
+map call has the room (10k prompt + 8000 + 2000 of 64k); what it spends is the notes
+budget: 31.7k tokens of notes at 4h21m, perhaps 37k at five hours, which still leaves the
+final call above its 24,000 reservation. Longer than that, `_fit_for_final` adds a
+consolidation tier, as designed.
+
+Generation during the documents measured 24.9-26.0 tok/s over the whole call, which
+includes reading 31.7k tokens of notes (~2 minutes) and the thinking; the probes' 46 tok/s
+is the generation rate alone.
+
 # What this codebase keeps teaching
 
 Five patterns cost most of a day between them, each more than once. They are

@@ -210,8 +210,8 @@ MeetingSummariser\
     ggml-silero-v5.1.2.bin
     segmentation-3.0.onnx
     speaker-embedding.onnx
-    Qwen3.8-27B-UD-IQ4_XS.gguf   <- High Quality, used at 15GB VRAM and above
-    Qwen3.8-27B-UD-IQ3_XXS.gguf  <- Low Quality, used below that
+    Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf  <- the language model: weights + MTP head
+    Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf  <- its per-layer n-gram table, kept in RAM
   prompts\
     map.txt
     group_reduce.txt
@@ -264,9 +264,10 @@ operator edits this file in Notepad; the end user never sees it.
 {
   "llm": {
     "model": "auto",
-    "ctx_size": 32768,
+    "ctx_size": 65536,
     "gpu_layers": "auto",
     "cpu_ffn_regex": "auto",
+    "n_cpu_moe": "auto",
     "cache_type_k": "q8_0",
     "cache_type_v": "q8_0",
     "threads": "auto",
@@ -279,16 +280,16 @@ operator edits this file in Notepad; the end user never sees it.
   "chunking": {
     "target_tokens": 10000,
     "overlap_tokens": 400,
-    "max_map_output_tokens": 4500,
+    "max_map_output_tokens": 8000,
     "group_reduce_threshold": 8,
     "group_size": 5,
-    "max_group_output_tokens": 2500
+    "max_group_output_tokens": 5000
   },
   "thinking": {
     "map": false,
     "group_reduce": false,
     "reduce": true,
-    "reduce_effort": "medium",
+    "reduce_effort": "high",
     "reduce_budget_tokens": 4000
   },
   "pipeline": {
@@ -340,7 +341,7 @@ the operator sets it explicitly.
 
 Everything marked `"auto"` is **detected per machine, not guessed**, and an explicit value
 always wins: `llm.model` picks the quantisation this card can hold (§13.3),
-`llm.gpu_layers` and `llm.cpu_ffn_regex` decide where the weights live (§11.1),
+`llm.gpu_layers`, `llm.cpu_ffn_regex` and `llm.n_cpu_moe` decide where the weights live (§11.1),
 `llm.threads` omits the flag so llama.cpp uses the physical core count, and `gpu.backend`
 chooses CUDA, Vulkan or CPU per engine (§2.1).
 
@@ -723,22 +724,64 @@ Launch:
 
 ```
 bin\llama-cuda\llama-server.exe ^
-  -m models\Qwen3.8-27B-UD-IQ4_XS.gguf ^
-  --ctx-size 32768 ^
+  -m models\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf ^
+  --ctx-size 65536 ^
   --flash-attn on ^
   --cache-type-k q8_0 --cache-type-v q8_0 ^
   --jinja ^
-  --batch-size 512 --ubatch-size 512 ^
+  --batch-size 2048 --ubatch-size 1024 ^
   --parallel 1 ^
   --host 127.0.0.1 --port 8080 ^
   --no-webui ^
-  --n-gpu-layers 99 --override-tensor "blk\.(42|43|...|63)\.ffn_.*=CPU"
+  --n-gpu-layers 99 --override-tensor "per_layer_token_embd=CPU" --n-cpu-moe 24 ^
+  --fit off ^
+  --spec-type draft-mtp --spec-draft-n-max 2 ^
+  --cache-type-k-draft q8_0 --cache-type-v-draft q8_0
 ```
 
-The binary folder, the last line, and the absence of `--threads` are all decided at
-runtime — see below and §2.1. The regex shown is what a 10 GB card computes; on a 17.9 GB
-card it is one block, and on unified memory the last line becomes `--n-gpu-layers 0` with
-no regex at all and the CPU binary is used instead.
+The binary folder, the placement line, and the absence of `--threads` are all decided at
+runtime — see below and §2.1. `--n-cpu-moe 24` is what a 16 GB card computes at 64k; an
+8 GB card computes 39, and on unified memory the placement line becomes `--n-gpu-layers 0`
+and the CPU binary is used instead. Where several NVIDIA cards are present, llama-server
+is pinned to the largest with `CUDA_VISIBLE_DEVICES`, because that is the one placement
+was sized against.
+
+**The model is Qwen4-35B-A3B at Unsloth's UD-Q4_K_XL**, which replaced Qwen3.8-27B at the
+operator's request after a side-by-side comparison of summaries. It needs llama.cpp
+b13077 or later (b13083 ships). It is a mixture-of-experts model, 35B parameters with
+about 3B active per token, and that changes placement completely
+(`BUILD_NOTES.md` §9az):
+
+- **Only the routed experts move.** Attention, the shared expert, the router and the MTP
+  head always sit on the GPU (the fixed cost: ~4.3 GiB at 32k context, ~5.1 GiB at 64k);
+  `--n-cpu-moe N` keeps the experts of the first N of 41 layers in system RAM.
+  `hardware.moe_cpu_layers` computes N from measured VRAM and the context: ~550 MiB per
+  layer on the card, after a 1.5 GiB reserve.
+- **The second file stays off the card.** It is a 10.7 GiB per-layer n-gram table, read
+  as a lookup; `per_layer_token_embd=CPU` keeps it in RAM, and llama.cpp reads its rows
+  from disk on demand.
+- **One model serves every card**, so there is no longer a Low Quality model. Measured
+  at 64k with the context 97% full (63,870 tokens), no slowdown at the end:
+
+  | Card | Experts in RAM | VRAM peak | Physical RAM | Prompt / generation |
+  |---|---|---|---|---|
+  | 16 GB | 24 of 41 | 15.0 GB | 14.2 GB | 275 / 47.6 tok/s |
+  | 8 GB | 39 of 41 | 6.6 GB | 23.1 GB | 163 / 33.4 tok/s |
+
+  The cost moves to system RAM: **32 GB of system RAM** covers both, comfortably with a
+  16 GB card and with ~9 GB to spare with an 8 GB one. Committed memory is ~28 GB either
+  way — Windows charges commit for device allocations — which RAM plus a normal page file
+  carries. Loading stays memory-mapped, so under memory pressure experts are re-read from
+  disk and generation slows rather than the server refusing to start.
+- **Over-placing does not fail on Windows; it gets ten times slower.** At 17 layers in
+  RAM the driver's sysmem fallback paged device memory and the run fell to 22 tok/s
+  prompt and 3 generation, with no error. The reserve is generous because erring by a
+  layer costs ~2% and erring the other way costs 90%.
+- **MTP stays on while experts are in RAM**, unlike the dense model below.
+
+Everything from here to the end of this subsection was measured on the dense Qwen3.8 and
+still governs it as a legacy model (selectable only while its file is on disk, so an
+install that updated its code before its weights keeps working).
 
 **Why `--override-tensor`:** where the weights do not fit, this pushes the FFN tensors of
 the upper layers into system RAM while keeping attention on the GPU. It is preferred over
@@ -841,23 +884,48 @@ default**. Left alone it will burn thousands of reasoning tokens on every map ca
   "min_p": 0.0,
   "presence_penalty": 0.0,
   "repeat_penalty": 1.0,
-  "max_tokens": 12000,
-  "chat_template_kwargs": { "enable_thinking": true, "reasoning_effort": "medium" }
+  "max_tokens": "<everything left in the window; at least 24000>",
+  "chat_template_kwargs": { "enable_thinking": true, "reasoning_effort": "high" }
 }
 ```
 
-**`max_tokens` is 12000, not the 8000 this section first specified.** Thinking and the
-document share it. Measured at 3h51m: ~3440 thinking + a 4158-token document = 7598, i.e.
-95% of 8000. At five hours 8000 binds and the *document* is what gets truncated
-(`BUILD_NOTES.md` §9x).
+**`reasoning_effort` names differ by model, and an unknown one is an HTTP 500.** Qwen4's
+template accepts `xhigh` / `high` / `low` / `off`; Qwen3.8's accepted `xhigh` / `medium` /
+`low` / `none`. `"medium"`, which this section used to send, is an error on Qwen4.
+`hardware.effort_for` translates the configured value to the nearest the running model
+accepts (`medium`→`high`, `none`→`off`, and back), and on a server on a port it sends
+none at all unless the served model's name identifies the family. Map calls send only
+`enable_thinking: false`; on Qwen4 that measured zero reasoning tokens.
 
-**On an external server it is derived from that server's context, not fixed.** 12000 is
-only safe because we pass `--reasoning-budget 4000` to our own, so thinking cannot take
-more than a third of it. We cannot set that flag on somebody else's server and there is
+**`max_tokens` is 24000, and the context 65536.** Thinking and the document share it.
+It was 8000, then 12000 when Qwen3.8 measured ~3440 thinking + a 4158-token document at
+3h51m (`BUILD_NOTES.md` §9x). Qwen4 writes about twice as much: on a 2h12m meeting both
+documents used the whole 4000 of thinking and then **hit 12000 mid-sentence**, the summary
+at 7977 document tokens and the minutes at 7150 (§9az).
+
+24000 is the **reservation**, not the limit: the notes are consolidated until they leave
+that much room, and the call itself is then given **everything left in the window**,
+`ctx - prompt - 2000` — ~47k after a 2h12m meeting's notes, ~38k after five hours'. A
+reservation as large as the longest possible document would force extra consolidation
+tiers, and lose detail, on every long meeting for room rarely used. The cost is a model
+stuck in a loop, which runs to the end of the window (~15 minutes) before the truncation
+marker below catches it. It needs the larger window: 5 hours of notes (~25k) + 24000 +
+2000 is ~51k. Only 10 of
+Qwen4's 40 blocks keep a KV cache, so 64k costs ~870 MiB of VRAM over 32k, which the
+placement charges for.
+
+**A document that still reaches the cap is marked, never passed off as complete.** The
+reduce appends *"This document reached the length limit and ends early"* and the log says
+so; a map note or group section that hits its own cap is logged. Before this, a cut-off
+document was saved in silence.
+
+**On an external server it is derived from that server's context, not fixed.** Our cap
+is only safe because we pass `--reasoning-budget 4000` to our own, so thinking cannot take
+more than a sixth of it. We cannot set that flag on somebody else's server and there is
 no per-request equivalent, so a model left on its default unlimited budget can spend the
 whole allowance reasoning and return `finish_reason: length` with empty content. Where
 the attached server has context to spare, spend it: `ctx - prompt - 2000`, capped at
-24000. The retry that degrades to thinking-off still exists; this stops it being reached
+32000. The retry that degrades to thinking-off still exists; this stops it being reached
 by a merely long think, which costs a full generation to discover.
 
 The split is deliberate. Map and group-reduce are mechanical consolidation — reasoning
@@ -1035,18 +1103,18 @@ Single page, no framework, no bundler, no CDN references. Everything served loca
    everything up to the final reduce is identical for the two modes, so it
    runs the same consolidated notes through a second final reduce and writes
    two files. One extra call. Its value is still `both` on the wire.
-3. Model dropdown — `High Quality: Qwen3.8-27B-UD-IQ4_XS` /
-   `Low Quality: Qwen3.8-27B-UD-IQ3_XXS` / `Port`, with a tooltip saying Low Quality suits
-   machines with about 8GB of video memory and High Quality about 16GB or more.
+3. Model dropdown — `Qwen4-35B-A3B UD-Q4_K_XL` / `Port`, with a tooltip saying the
+   built-in model runs from about 8GB of video memory given 32GB of system memory, and
+   roughly twice as fast with 16GB of video memory.
 
-   The default is **detected**, not configured: VRAM is read at startup and
-   IQ4_XS chosen at 15GB or above (15, not 16 — cards sold as 16GB report as
-   little as 15.8GB once the driver has taken its share). The user can override
-   the default; detection picks it, it does not overrule anyone. The time
-   estimate updates with the choice, since the two differ by roughly 2x.
+   There is one shipped model, placed to fit whatever card is found (§11.1), so there
+   is nothing to choose between. A legacy Qwen3.8 file still on disk is listed as
+   `(older)` and stays selectable, so an install that updated its code before its 36 GB
+   of weights keeps working; detection prefers Qwen4 wherever its files are present and
+   the llama.cpp build can load it.
 
-   Both models ship. `llm.model` and `llm.cpu_ffn_regex` default to `"auto"`;
-   an explicit value in `config.json` still wins.
+   `llm.model`, `llm.cpu_ffn_regex` and `llm.n_cpu_moe` default to `"auto"`; an
+   explicit value in `config.json` still wins.
 
    **`Port` is the third entry**, added at the operator's request. It reveals a port box
    (default **9931**) and sends every LLM call to `127.0.0.1:<port>` instead of launching

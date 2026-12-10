@@ -213,14 +213,13 @@
         state.recommended = d.recommended;
         var gb = d.vram_mb ? (d.vram_mb / 1024).toFixed(1) + " GB" : "unknown";
         var how = { cuda: "NVIDIA", vulkan: "Vulkan", cpu: "the processor" };
-        // Read the tier out of the model's own label rather than comparing
-        // against a hard-coded key: the High Quality key changed from
-        // "q4_k_m" to "iq4_xs" and this line silently began telling every
-        // machine that Low Quality was selected while High Quality ran.
+        // Name the model from its own label rather than a hard-coded key:
+        // keys change between releases, and a stale one here once told every
+        // machine the wrong model was selected.
         var picked = (d.models || []).filter(function (m) {
           return m.key === d.recommended;
         })[0];
-        var tier = picked ? String(picked.label).split(":")[0].trim() : "a model";
+        var tier = picked ? String(picked.label) : "a model";
         var note = "Detected " + (d.device || "a graphics card") + " with " + gb +
                    " of video memory, so " + tier +
                    " is selected. You can change it.";
@@ -234,7 +233,7 @@
         }
         // Kept so switching away from Port and back restores what the
         // detection actually found, rather than leaving the port explanation
-        // sitting under a High Quality selection.
+        // sitting under a model selection.
         state.modelNote = note;
         syncPort();
         sel.addEventListener("change", function () {

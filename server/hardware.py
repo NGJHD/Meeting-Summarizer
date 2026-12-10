@@ -1,13 +1,21 @@
 """GPU detection and LLM model selection.
 
-Which quantisation to run is a property of the machine, not a preference, so
-it is detected rather than configured. UD-IQ4_XS is the High Quality choice:
-13.27 GiB of weights, which is small enough to sit entirely on a 16 GB card
-alongside the KV cache and its own multi-token-prediction draft context. Five
-runs each against Q4_K_M, Q4_K_S and a second IQ4_XS build found no quality
-difference that reproduces, and a 3.4-3.6x speed advantage that does
-(BUILD_NOTES §9z). Below the threshold, IQ3_XXS at 10.9 GB runs where the
-larger file would be thrashing over PCIe.
+Which quantisation to run, and where its weights live, is a property of the
+machine, not a preference, so both are detected rather than configured.
+
+There is one shipped model: Qwen4-35B-A3B at Unsloth's UD-Q4_K_XL. It is a
+mixture-of-experts model -- 35B parameters, about 3B active per token -- so it
+is placed differently from the dense Qwen3.8-27B it replaced: the attention,
+shared expert and router always sit on the GPU, and only as many layers'
+*routed experts* as fit join them; the rest stay in system RAM and the CPU
+computes them (`--n-cpu-moe`). That is what lets one file serve every card
+from 8 GB up, and why there is no longer a separate Low Quality model: on
+an 8 GB card the same weights run with every expert in RAM, at roughly 60% of
+the 16 GB speed (BUILD_NOTES 9az).
+
+The Qwen3.8 files are kept as LEGACY_MODELS: selectable while present, never
+downloaded, so an install that updated its code but not yet its 36 GB of
+weights keeps working on what it has.
 
 The user can still override the choice in the UI. The detection picks the
 default; it does not overrule anybody.
@@ -23,31 +31,15 @@ from . import config
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# The Qwen3.8 dense-model threshold. Only the legacy entries use it now.
+#
 # 15 GB, not 16: cards advertised as 16 GB report anywhere from 15.8 GB down
 # once the driver has taken its share, and a threshold that a 16 GB card fails
 # would be worse than useless.
-#
-# Deliberately unchanged when High Quality moved from Q4_K_M (15.33 GiB) to
-# UD-IQ4_XS (13.27 GiB). The smaller file would clear a lower bar, but lowering
-# it would hand High Quality to cards that have never run it here, and the
-# point of the switch was to make the *same* machines faster rather than to
-# widen who gets the large model. Lower it only with measurements from a
-# 12-14 GB card in hand.
 HIGH_MIN_VRAM_MB = 15000
 
 # Headroom for the KV cache at ctx_size 32768 with q8_0 keys and values, plus
-# llama.cpp's compute buffers.
-#
-# Deliberately *not* generous. llama.cpp loads weights through mmap, so a model
-# that does not quite fit is paged rather than refused -- `/health` returns 200
-# with only 907 MiB resident, and VRAM fills as inference runs. Allocation
-# therefore does not hard-fail, which makes over-offloading the worse mistake
-# of the two: it guarantees CPU execution for layers that would have fitted,
-# while under-offloading merely lets the pager sort it out.
-#
-# Measured: IQ3_XXS (10.9 GB) ran on this 10 GB card with only 8 layers
-# offloaded, peaking at 9.8 GB. This is an estimate and a starting point --
-# set `llm.cpu_ffn_regex` explicitly in config.json to override it.
+# llama.cpp's compute buffers -- for the *dense* legacy models.
 #
 # Confirmed in GiB on the 16 GB card: IQ3_XXS is 10.18 GiB of weights and sat
 # at 11.69 GiB resident with everything on the GPU, so 1.5 GiB it is.
@@ -59,55 +51,129 @@ NUM_LAYERS = 64
 # therefore what moving one block to the CPU actually frees on the GPU.
 FFN_FRACTION = 0.67
 
+# --- mixture-of-experts placement (Qwen4) ----------------------------------
+#
+# Measured on the 16 GB RTX 5060 Ti alone, b13083, ctx 32768, q8_0 KV, MTP
+# with its own q8_0 draft cache, -ub 1024, no projector (BUILD_NOTES 9az):
+#
+#   routed experts in RAM   VRAM peak   prompt tok/s   generation tok/s
+#   all 41                   4.7 GB        145             29
+#   22                      15.2 GB        277             46.5
+#   20                      15.9 GB        234             43   <- at the edge
+#   17                      overflow        22              3   <- see below
+#
+# So the fixed cost -- everything except routed experts, plus KV, compute and
+# draft buffers -- is ~4.3 GiB, and each layer's experts moved onto the card
+# costs ~550 MiB once its compute share is counted (the files say 0.45-0.55
+# GiB of weights per layer).
+#
+# **Over-placing does not fail on Windows. It gets ten times slower.** The
+# driver's sysmem fallback quietly pages device memory into system RAM, so
+# nothing errors and nothing is logged: the job simply crawls. That is why the
+# reserve is generous -- it also has to carry the desktop (0.5-1.1 GB on the
+# card that drives the display) and the cuBLAS workspace taken at the first
+# request. Erring by a layer costs ~2% of speed; erring the other way costs 90%.
+#
+# The fixed part grows with the context window -- KV for the 10 attention
+# blocks and the MTP head, and the compute buffers -- by ~870 MiB from 32k to
+# 64k (4256 -> ~5130 measured), so it is charged per token of context.
+MOE_FIXED_BASE_MIB = 3430
+MOE_FIXED_PER_CTX_TOKEN_MIB = 0.0266
+MOE_LAYER_MIB = 550
+MOE_RESERVE_MIB = 1536
+
+
+def moe_fixed_mib(ctx_size: int) -> int:
+    """Everything on the card except routed experts, at this context."""
+    return int(MOE_FIXED_BASE_MIB + MOE_FIXED_PER_CTX_TOKEN_MIB * max(ctx_size, 0))
+
+
+def _ctx_size() -> int:
+    try:
+        return int(config.load_config()["llm"].get("ctx_size", 65536))
+    except Exception:  # noqa: BLE001 - placement must not fail on a bad config
+        return 65536
+
+# Qwen4's chat template raises -- HTTP 500 -- on any reasoning effort outside
+# its set. "medium", Qwen3.8's default and what config.json used to send, is
+# one of those. Values are translated to the nearest the model accepts.
+_QWEN4_EFFORT = {"set": ("xhigh", "high", "low", "off"), "default": "high",
+                 "alias": {"medium": "high", "none": "off"}}
+_QWEN38_EFFORT = {"set": ("xhigh", "medium", "low", "none"), "default": "medium",
+                  "alias": {"high": "medium", "off": "none"}}
+
+_QWEN4_REV = ("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"
+              "3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_XL/")
+
 MODELS = [
     {
-        "key": "iq4_xs",
-        "file": "Qwen3.8-27B-UD-IQ4_XS.gguf",
-        "label": "High Quality: Qwen3.8-27B-UD-IQ4_XS",
-        "size_gb": 14.3,
-        "min_vram_mb": HIGH_MIN_VRAM_MB,
-        # Where it comes from, pinned to the same immutable revision
-        # DOWNLOAD_MODELS.bat uses. Here so the app can offer the download
-        # itself: an install updating from 1.0.x keeps its Q4_K_M and would
-        # otherwise never receive this one without being told to re-run a
-        # batch file nobody knows about (BUILD_NOTES 9an).
-        "url": "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/"
-               "4ca720788d1e01f1bff70c033e0d0028fd02e502/"
-               "Qwen3.8-27B-UD-IQ4_XS.gguf?download=true",
-        "min_size": 14_000_000_000,
-        # Multi-token prediction, from the layer inside the file itself
-        # (blk.64.nextn.*). Applied only when the model fits without offload --
-        # see llm.LlamaServer.spec_type.
-        "spec": "draft-mtp",
-    },
-    {
-        "key": "iq3_xxs",
-        "file": "Qwen3.8-27B-UD-IQ3_XXS.gguf",
-        "label": "Low Quality: Qwen3.8-27B-UD-IQ3_XXS",
-        "size_gb": 10.9,
+        "key": "q4_k_xl",
+        "family": "qwen4",
+        # The first shard is what llama.cpp is given; it opens the second from
+        # the same folder by itself. Shard 2 is the per-layer n-gram table,
+        # 10.7 GiB, which is kept off the GPU (`per_layer_token_embd=CPU`) and
+        # read from disk on demand -- it does not need to fit in RAM either.
+        "file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "files": [
+            {"file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+             "url": _QWEN4_REV + "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+                    "?download=true",
+             "min_size": 24_700_000_000, "size": 24_719_106_144},
+            {"file": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+             "url": _QWEN4_REV + "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+                    "?download=true",
+             "min_size": 11_500_000_000, "size": 11_520_258_240},
+        ],
+        "label": "Qwen4-35B-A3B UD-Q4_K_XL",
+        "size_gb": 36.2,
         "min_vram_mb": 0,
-        "url": "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/"
-               "4ca720788d1e01f1bff70c033e0d0028fd02e502/"
-               "Qwen3.8-27B-UD-IQ3_XXS.gguf?download=true",
-        "min_size": 10_000_000_000,
+        "moe": True,
+        # Blocks 0-40; block 40 is the multi-token-prediction head.
+        "moe_layers": 41,
+        # Earlier builds load the file but silently discard the MTP head, and
+        # anything before qwen4exp support does not load it at all.
+        "min_build": 13077,
+        # The MTP layer is inside the file. On a MoE model it is used even
+        # while experts sit in RAM: every measurement in 9az ran with it.
         "spec": "draft-mtp",
+        "spec_with_offload": True,
+        "effort": _QWEN4_EFFORT,
     },
 ]
 
-# Models an older install may still have on disk. The update payload carries
-# no `models\` (BUILD_NOTES 9q), so a copy updating from 1.0.x keeps the
-# Q4_K_M it downloaded and never receives UD-IQ4_XS until DOWNLOAD_MODELS.bat
-# is run again. Requiring a file the updater cannot deliver would stop those
-# installs from starting at all, so Q4_K_M stays selectable while it is
-# present -- it is a perfectly good model, just slower (BUILD_NOTES 9z).
+# Models an older install may still have on disk. Never downloaded, never
+# offered: they are here so an install that updated its code but not its
+# weights keeps running on what it has until the new model arrives.
 LEGACY_MODELS = [
     {
+        "key": "iq4_xs",
+        "family": "qwen3.8",
+        "file": "Qwen3.8-27B-UD-IQ4_XS.gguf",
+        "label": "Qwen3.8-27B-UD-IQ4_XS (older)",
+        "size_gb": 14.3,
+        "min_vram_mb": HIGH_MIN_VRAM_MB,
+        "spec": "draft-mtp",
+        "effort": _QWEN38_EFFORT,
+    },
+    {
         "key": "q4_k_m",
+        "family": "qwen3.8",
         "file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
-        "label": "High Quality (older): Qwen3.8-27B-UD-Q4_K_M",
+        "label": "Qwen3.8-27B-UD-Q4_K_M (older)",
         "size_gb": 16.5,
         "min_vram_mb": HIGH_MIN_VRAM_MB,
         "spec": "draft-mtp",
+        "effort": _QWEN38_EFFORT,
+    },
+    {
+        "key": "iq3_xxs",
+        "family": "qwen3.8",
+        "file": "Qwen3.8-27B-UD-IQ3_XXS.gguf",
+        "label": "Qwen3.8-27B-UD-IQ3_XXS (older)",
+        "size_gb": 10.9,
+        "min_vram_mb": 0,
+        "spec": "draft-mtp",
+        "effort": _QWEN38_EFFORT,
     },
 ]
 
@@ -115,27 +181,99 @@ ALL_MODELS = MODELS + LEGACY_MODELS
 BY_KEY = {m["key"]: m for m in ALL_MODELS}
 
 
-def _by_preference(models: list) -> list:
-    """Most capable first, which is the order the dropdown and the default use.
+def model_files(key: str) -> list:
+    """Every file a model needs, as paths. One for most; two for Qwen4."""
+    m = BY_KEY[key]
+    names = [f["file"] for f in m.get("files", [])] or [m["file"]]
+    return [config.MODELS / n for n in names]
 
-    `min_vram_mb` descending: it is what the original two-entry list encoded by
-    hand, and appending a legacy entry broke it -- an install holding both
-    Q4_K_M and IQ3_XXS was offered Low Quality on a 16 GB card because the
-    legacy entry sorted last. Stable, so a shipped model still precedes a
-    legacy one of the same tier.
-    """
-    return sorted(models, key=lambda m: -m["min_vram_mb"])
+
+def model_present(key: str) -> bool:
+    """All of the model's files are here and none is a truncated download."""
+    m = BY_KEY[key]
+    sizes = {f["file"]: f.get("min_size", 0) for f in m.get("files", [])}
+    for path in model_files(key):
+        try:
+            if path.stat().st_size < sizes.get(path.name, 0):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def runnable(key: str) -> bool:
+    """Present, and the llama.cpp build this machine will launch can load it."""
+    if not model_present(key):
+        return False
+    need = int(BY_KEY[key].get("min_build") or 0)
+    if not need:
+        return True
+    have = llama_build(config.backend("llama"))
+    return have == 0 or have >= need      # 0 = could not tell; do not block
 
 
 def available_models() -> list:
     """Shipped models, plus any legacy one actually on disk."""
-    return _by_preference([m for m in ALL_MODELS
-                           if m in MODELS or model_path(m["key"]).exists()])
+    return [m for m in ALL_MODELS if m in MODELS or model_present(m["key"])]
 
 
 def any_model_present() -> bool:
     """Is there at least one language model to run?"""
-    return any(model_path(m["key"]).exists() for m in ALL_MODELS)
+    return any(model_present(m["key"]) for m in ALL_MODELS)
+
+
+_build_cache: dict = {}
+
+
+def llama_build(backend: str) -> int:
+    """The llama.cpp build number of one backend's llama-server. 0 if unknown.
+
+        version: 1.1.1-dev (build 13083, commit 866dc60a3)
+
+    Needed because the in-app updater replaces code, not binaries: an install
+    can arrive at this version still carrying a llama.cpp that cannot load
+    Qwen4, and finding that out from a failed launch an hour into a job is the
+    wrong time.
+    """
+    if backend in _build_cache:
+        return _build_cache[backend]
+    exe = config.llama_server_path(backend)
+    build = 0
+    if exe.exists():
+        m = re.search(r"build\s+(\d+)", _run([str(exe), "--version"], timeout=30))
+        build = int(m.group(1)) if m else 0
+    _build_cache[backend] = build
+    return build
+
+
+def forget_builds() -> None:
+    """After the engine has been replaced in place."""
+    _build_cache.clear()
+
+
+def effort_for(key: str, requested: str):
+    """The reasoning effort to send for this model, or None to send none.
+
+    None for a model we cannot identify -- a server on a port running
+    something we do not know -- because an unknown value is a hard error in
+    these templates and leaving it out simply takes the model's own default.
+    """
+    m = BY_KEY.get(key)
+    if not m or "effort" not in m:
+        return None
+    spec = m["effort"]
+    value = spec["alias"].get(requested, requested)
+    return value if value in spec["set"] else spec["default"]
+
+
+def family_key(model_name: str) -> str:
+    """Map a served model's file name or alias to one of our keys, or ""."""
+    lower = (model_name or "").lower()
+    if "qwen4" in lower:
+        return "q4_k_xl"
+    if "qwen3.8" in lower or "qwen3_8" in lower:
+        return "iq4_xs"
+    return ""
 
 
 # Which inference backend to run. CUDA is fastest where it exists; Vulkan is
@@ -159,14 +297,22 @@ def _run(cmd: list, timeout: int = 20) -> str:
     return (proc.stdout or "") + (proc.stderr or "")
 
 
-def _nvidia_vram_mb() -> int:
+def _nvidia_gpus() -> list:
+    """[(uuid, total MiB), ...] for every NVIDIA card, in nvidia-smi's order."""
+    found = []
     for line in _run(
-        ["nvidia-smi", "--query-gpu=memory.total",
+        ["nvidia-smi", "--query-gpu=uuid,memory.total",
          "--format=csv,noheader,nounits"], timeout=15).splitlines():
-        m = re.search(r"\d+", line)
+        m = re.match(r"\s*(GPU-[0-9a-fA-F-]+)\s*,\s*(\d+)", line)
         if m:
-            return int(m.group())
-    return 0
+            found.append((m.group(1), int(m.group(2))))
+    return found
+
+
+def _nvidia_vram_mb() -> int:
+    """The largest NVIDIA card's VRAM. It used to be the *first* card's,
+    which on a two-card machine may be the smaller one."""
+    return max((mib for _uuid, mib in _nvidia_gpus()), default=0)
 
 
 def _vulkan_devices() -> list:
@@ -240,11 +386,17 @@ def detect_gpu() -> dict:
 
 
 def _probe() -> dict:
-    vram = _nvidia_vram_mb()
-    if vram > 0:
+    gpus = _nvidia_gpus()
+    if gpus:
+        uuid, vram = max(gpus, key=lambda g: g[1])
+        # With more than one card the language model is pinned to the largest
+        # (llm.LlamaServer.start): placement sizes the experts against that
+        # card alone, and letting llama.cpp spread over every card would
+        # place against a total nobody computed.
         info = {"vendor": "nvidia", "backend": "cuda", "vram_mb": vram,
                 "device": "NVIDIA GPU", "uma": False, "matrix_cores": "",
-                "device_id": "", "device_index": 0}
+                "device_id": "", "device_index": 0,
+                "cuda_uuid": uuid if len(gpus) > 1 else ""}
     else:
         devices = _vulkan_devices()
         if devices:
@@ -376,8 +528,14 @@ def detect_vram_mb() -> int:
     return detect_gpu()["vram_mb"]
 
 
-def placement(key: str, gpu: dict) -> tuple[str, str]:
-    """(--n-gpu-layers, --override-tensor) for this model on this machine.
+def placement(key: str, gpu: dict) -> tuple[str, str, int | None]:
+    """(--n-gpu-layers, --override-tensor, --n-cpu-moe) for this model here.
+
+    The third is None for a dense model. For a mixture-of-experts model the
+    split is by *experts*, not by FFN blocks -- see moe_placement -- and the
+    override only keeps the n-gram table off the card.
+
+    What follows was measured on the dense Qwen3.8 and still governs it.
 
     Two regimes, both measured rather than reasoned about.
 
@@ -430,36 +588,85 @@ def placement(key: str, gpu: dict) -> tuple[str, str]:
     where the memory bus decides it, prefill on the GPU where compute does.
     That is why it wins on both counts.
     """
+    if BY_KEY.get(key, {}).get("moe"):
+        return moe_placement(key, gpu)
     if gpu.get("uma"):
-        return "0", ""
-    return "99", offload_regex(key, gpu["vram_mb"])
+        return "0", "", None
+    return "99", offload_regex(key, gpu["vram_mb"]), None
+
+
+# The n-gram table (shard 2, 10.7 GiB) is a lookup, not a matmul: it stays in
+# system RAM -- read from disk on demand -- wherever the rest goes.
+MOE_TABLE_OVERRIDE = "per_layer_token_embd=CPU"
+
+
+def moe_cpu_layers(key: str, vram_mb: int, ctx_size: int = 0) -> int:
+    """How many layers' routed experts stay in system RAM on this card.
+
+    `--n-cpu-moe N` keeps the experts of blocks 0..N-1 in RAM. Everything that
+    is not a routed expert -- attention, the shared expert, the router, the
+    MTP head -- always goes on the card; that is the fixed cost. Whatever room
+    remains after it and the reserve holds whole layers of experts.
+
+        at ctx 32768:  16 GB card -> 22 in RAM (measured best);  8 GB -> 37
+        at ctx 65536:  16 GB card -> 24 in RAM;                  8 GB -> 39
+    """
+    layers = int(BY_KEY[key].get("moe_layers") or 0)
+    if vram_mb <= 0:
+        return layers
+    room = vram_mb - MOE_RESERVE_MIB - moe_fixed_mib(ctx_size or _ctx_size())
+    on_gpu = max(0, min(layers, int(room // MOE_LAYER_MIB)))
+    return layers - on_gpu
+
+
+def moe_placement(key: str, gpu: dict) -> tuple[str, str, int | None]:
+    """Placement for a mixture-of-experts model.
+
+    Unified memory and cards too small for the fixed part run on the
+    processor: an integrated GPU has no bandwidth to offer (see placement),
+    and a card that cannot hold the attention would page.
+
+    With 3B active parameters the processor is a reasonable home: on this
+    Ryzen 9 3900X with every expert in RAM, generation still ran at 29 tok/s
+    with a 16 GB card doing only the attention.
+    """
+    layers = int(BY_KEY[key].get("moe_layers") or 0)
+    # Below this the fixed part itself does not fit, and the processor is
+    # better than a card that pages.
+    if gpu.get("uma") or gpu.get("vram_mb", 0) < moe_fixed_mib(_ctx_size()) + 1024:
+        return "0", "", None
+    return "99", MOE_TABLE_OVERRIDE, moe_cpu_layers(key, gpu["vram_mb"])
 
 
 def choose_key(vram_mb: int) -> str:
     """The model this machine should use by default.
 
-    A unified-memory GPU never gets the large one, whatever it advertises. The
-    figure is a share of system RAM rather than a budget: a Radeon 780M reports
-    18 GB on a 32 GB machine, which clears the 15 GB threshold and would select
-    the 16.5 GB model -- on a device that will not allocate 4. It also runs on
-    the CPU there (see gpu_layers_for), where the smaller model is roughly
-    twice as fast and leaves the machine usable.
+    The first in ALL_MODELS order that is on disk, loadable by this machine's
+    llama.cpp build, and whose VRAM threshold this card clears. Qwen4 has no
+    threshold -- it is placed to fit (moe_placement) -- so wherever it is
+    present and the engine is new enough, it wins.
+
+    A unified-memory GPU never gets a large *dense* model, whatever it
+    advertises: the figure is a share of system RAM, not a budget (a Radeon
+    780M reports 18 GB on a 32 GB machine). A MoE model runs on the processor
+    there with 3B active parameters, which is exactly what that machine wants.
     """
-    # Only files that are actually here. An install updated from 1.0.x has
-    # Q4_K_M and no UD-IQ4_XS, and defaulting to a model it cannot load would
-    # fail at the LLM stage, an hour in.
-    here = _by_preference([m for m in ALL_MODELS if model_path(m["key"]).exists()])
+    # Only files that are actually here, and that this engine can load.
+    # Defaulting to a model that will not load fails at the LLM stage, an
+    # hour in.
+    here = [m for m in ALL_MODELS if runnable(m["key"])]
     if not here:
-        return MODELS[-1]["key"]          # nothing on disk; report the default
-    if detect_gpu().get("uma"):
-        return here[-1]["key"]
-    # Unlike placement(), this applies to every unified-memory device, not just
-    # AMD: whatever a shared-memory GPU advertises, a large model in RAM the
-    # operating system is also using is the wrong choice on any of them.
+        return MODELS[0]["key"]           # nothing usable; report the default
+    uma = detect_gpu().get("uma")
     for model in here:
+        if model.get("moe"):
+            return model["key"]
+        if uma:
+            continue
         if vram_mb >= model["min_vram_mb"]:
             return model["key"]
-    return here[-1]["key"]
+    # A dense model only: the smallest is the one that will cope.
+    return min(here, key=lambda m: m["size_gb"])["key"]
 
 
 def resolve_key(requested: str, vram_mb: int | None = None) -> str:
@@ -472,6 +679,7 @@ def resolve_key(requested: str, vram_mb: int | None = None) -> str:
 
 
 def model_path(key: str):
+    """The file llama.cpp is given: the first shard where there are two."""
     return config.MODELS / BY_KEY[key]["file"]
 
 
@@ -552,7 +760,7 @@ def describe(vram_mb: int) -> dict:
             {
                 "key": m["key"],
                 "label": m["label"],
-                "available": model_path(m["key"]).exists(),
+                "available": runnable(m["key"]),
                 "size_gb": m["size_gb"],
             }
             for m in available_models()

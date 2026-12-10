@@ -29,7 +29,7 @@ LLM_FAILED = "The language model could not be started."
 LLM_CALL_FAILED = "The language model stopped responding."
 EXTERNAL_FAILED = (
     "Nothing answered on the port you chose. Start the language model server "
-    "first, or pick High Quality or Low Quality instead."
+    "first, or pick the built-in model instead."
 )
 
 # The Model dropdown's third entry: not a quantisation but "somebody else's
@@ -42,11 +42,11 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _OPEN_THINK_RE = re.compile(r"^.*?</think>", re.DOTALL)
 
 # The chat template raises a Jinja exception - surfacing as HTTP 500 - for any
-# effort outside this set, and silently rewrites "high" to "xhigh"
-# (BUILD_NOTES.md section 5). Validate before dispatch rather than after.
-# Qwen3.8 accepts xhigh / medium / low / none (Unsloth's published set).
-# Anything else falls back to medium, so an unrecognised value is never sent.
-VALID_EFFORT = {"xhigh", "medium", "low", "none"}
+# effort outside its set, and the sets differ by model: Qwen4 accepts xhigh /
+# high / low / off, Qwen3.8 xhigh / medium / low / none. The translation is
+# per model, in hardware.effort_for; this is only the union, for validating
+# config.json.
+VALID_EFFORT = {"xhigh", "high", "medium", "low", "off", "none"}
 
 # How long to wait for a server we did not start. See LlamaServer.attach.
 ATTACH_TIMEOUT_S = 10.0
@@ -60,6 +60,14 @@ BUDGET_MESSAGE = (
     "\n\nThat is enough planning. Write the finished document now, in full, "
     "using the structure asked for.\n"
 )
+
+
+def _explicit_int(value) -> Optional[int]:
+    """An operator's number from config.json, or None for "auto" / blank."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def strip_thinking(text: str) -> str:
@@ -195,11 +203,16 @@ class LlamaServer:
         self._conn: Optional[HTTPConnection] = None
         self._conn_lock = threading.Lock()
         self._resolved = None
+        self._remote_name = ""
+        # How the last chat() ended: "stop", or "length" when it ran into
+        # max_tokens. A cut-off answer is still returned -- half a document
+        # beats none -- so callers check this to say so (BUILD_NOTES 9az).
+        self.last_finish = ""
 
     # -- lifecycle -------------------------------------------------------
 
-    def resolve_model(self) -> tuple[Path, str, str]:
-        """Return (weights path, gpu_layers, offload regex).
+    def resolve_model(self) -> tuple[Path, str, str, Optional[int]]:
+        """Return (weights path, gpu_layers, offload regex, n_cpu_moe).
 
         "auto" means: pick the quantisation this machine can actually hold, and
         then get out of llama.cpp's way. It fits the model to free device
@@ -219,7 +232,7 @@ class LlamaServer:
             # GPU: the server on that port was started by somebody else, with
             # whatever model and offload they chose.
             self.job.model_key = EXTERNAL
-            self._resolved = (Path(), "", "")
+            self._resolved = (Path(), "", "", None)
             return self._resolved
 
         layers = str(self.llm.get("gpu_layers", "auto"))
@@ -238,22 +251,29 @@ class LlamaServer:
             # An explicit path in config.json still wins.
             self._resolved = (config.resolve(requested),
                               "" if layers == "auto" else layers,
-                              "" if regex == "auto" else regex)
+                              "" if regex == "auto" else regex,
+                              _explicit_int(self.llm.get("n_cpu_moe")))
             return self._resolved
 
         gpu = hardware.detect_gpu()
         key = hardware.resolve_key(requested, gpu["vram_mb"])
         path = hardware.model_path(key)
-        auto_layers, auto_regex = hardware.placement(key, gpu)
+        auto_layers, auto_regex, auto_moe = hardware.placement(key, gpu)
         if layers == "auto":
             layers = auto_layers
         if regex == "auto":
             regex = auto_regex
+        n_cpu_moe = _explicit_int(self.llm.get("n_cpu_moe"))
+        if n_cpu_moe is None:
+            n_cpu_moe = auto_moe
 
+        total = int(hardware.BY_KEY[key].get("moe_layers") or 0)
         placement = ("llama.cpp decides" if layers == ""
                      else "on the processor" if layers == "0"
+                     else "experts of %d of %d layers in system RAM"
+                     % (n_cpu_moe, total) if n_cpu_moe
                      else "%d FFN blocks to system RAM" % (regex.count("|") + 1)
-                     if regex else "fully on the GPU")
+                     if regex and "ffn" in regex else "fully on the GPU")
         self.job.log(
             "llm: %s | %s via %s (%d MiB%s) | %s"
             % (path.name, gpu["device"], config.backend("llama"), gpu["vram_mb"],
@@ -263,22 +283,28 @@ class LlamaServer:
         # job that never went through the dropdown -- one reopened from the
         # history list, say -- would otherwise be timed against the wrong one.
         self.job.model_key = key
-        self._resolved = (path, layers, regex)
+        self._resolved = (path, layers, regex, n_cpu_moe)
         return self._resolved
 
     def command(self) -> list[str]:
         from . import hardware
 
-        model, layers, regex = self.resolve_model()
+        model, layers, regex, n_cpu_moe = self.resolve_model()
+        moe = bool(hardware.BY_KEY.get(self.job.model_key, {}).get("moe"))
+        # A bigger micro-batch amortises the trip experts in RAM make over
+        # PCIe: on Qwen4 with experts in RAM, -ub 1024 read prompts 2.4x
+        # faster than -ub 256 for ~1.5 GB more compute buffer -- which the
+        # placement constants already include. Speed only; outputs unchanged.
+        batch, ubatch = ("2048", "1024") if moe else ("512", "512")
         cmd = [
             str(config.LLAMA_SERVER),
             "-m", str(model),
-            "--ctx-size", str(int(self.llm.get("ctx_size", 32768))),
+            "--ctx-size", str(int(self.llm.get("ctx_size", 65536))),
             "--flash-attn", "on",
             "--cache-type-k", str(self.llm.get("cache_type_k", "q8_0")),
             "--cache-type-v", str(self.llm.get("cache_type_v", "q8_0")),
             "--jinja",
-            "--batch-size", "512", "--ubatch-size", "512",
+            "--batch-size", batch, "--ubatch-size", ubatch,
             "--parallel", "1",
             "--host", "127.0.0.1", "--port", str(self.port),
             "--no-webui",
@@ -302,20 +328,34 @@ class LlamaServer:
         if device_id and layers != "0":
             cmd += ["--device", device_id]
         if regex:
-            # Keep attention on the GPU and push the upper blocks' FFN tensors
-            # into system RAM. Measured 2.4x faster than letting llama.cpp fit
-            # whole layers, at identical VRAM -- see hardware.placement.
+            # Dense: keep attention on the GPU and push the upper blocks' FFN
+            # tensors into system RAM, measured 2.4x faster than letting
+            # llama.cpp fit whole layers. MoE: keep the n-gram table off the
+            # card. See hardware.placement.
             cmd += ["--override-tensor", regex]
-        spec = self.spec_type(regex)
+        if n_cpu_moe:
+            cmd += ["--n-cpu-moe", str(n_cpu_moe)]
+        if layers or regex or n_cpu_moe:
+            # We have placed it ourselves. b13083's own fitter refuses to run
+            # alongside -ngl / -ot rather than quietly giving way.
+            cmd += ["--fit", "off"]
+        spec = self.spec_type(regex, n_cpu_moe)
         if spec:
             cmd += ["--spec-type", spec]
+            if moe:
+                # Two drafted tokens per step, with the draft's own cache at
+                # the same q8_0 as the main one: the settings every Qwen4
+                # measurement ran with (BUILD_NOTES 9az).
+                cmd += ["--spec-draft-n-max", "2",
+                        "--cache-type-k-draft", str(self.llm.get("cache_type_k", "q8_0")),
+                        "--cache-type-v-draft", str(self.llm.get("cache_type_v", "q8_0"))]
         budget = self._reasoning_budget()
         if budget > 0:
             cmd += ["--reasoning-budget", str(budget)]
             cmd += ["--reasoning-budget-message", BUDGET_MESSAGE]
         return cmd
 
-    def spec_type(self, regex: str) -> str:
+    def spec_type(self, regex: str, n_cpu_moe: Optional[int] = None) -> str:
         """Speculative decoding for this model on this card. "" = off.
 
         "draft-mtp" uses the multi-token-prediction layer carried inside the
@@ -341,10 +381,10 @@ class LlamaServer:
         requested = str(self.llm.get("spec_type", "auto"))
         if requested != "auto":
             return requested
-        if regex:
+        model = hardware.BY_KEY.get(self.job.model_key, {})
+        if (regex or n_cpu_moe) and not model.get("spec_with_offload"):
             return ""                     # already offloading; do not add to it
-        key = self.job.model_key
-        return str(hardware.BY_KEY.get(key, {}).get("spec") or "")
+        return str(model.get("spec") or "")
 
     def _reasoning_budget(self) -> int:
         """Ceiling on thinking tokens for the final reduce. 0 = unrestricted.
@@ -372,7 +412,7 @@ class LlamaServer:
         if self.external:
             self.attach()
             return
-        model, _layers, _regex = self.resolve_model()
+        model, _layers, _regex, _moe = self.resolve_model()
         if not model.exists():
             raise JobError(LLM_FAILED, "model file missing: %s" % model)
 
@@ -381,12 +421,20 @@ class LlamaServer:
         # stderr to a file, never a pipe: llama-server is verbose and a full
         # pipe would block it exactly as it did whisper (BUILD_NOTES 3.7).
         self._log_handle = open(log_path, "w", encoding="utf-8", errors="replace")
+        from . import hardware
+
+        env = config.child_env()
+        uuid = hardware.detect_gpu().get("cuda_uuid")
+        if uuid and config.backend("llama") == "cuda":
+            # Several NVIDIA cards: use only the one placement was sized for.
+            env["CUDA_VISIBLE_DEVICES"] = uuid
+            self.job.log("llm: pinned to the largest GPU (%s)" % uuid)
         try:
             self.proc = subprocess.Popen(
                 self.command(),
                 stdout=self._log_handle,
                 stderr=subprocess.STDOUT,
-                env=config.child_env(),
+                env=env,
                 creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
             )
         except OSError as exc:
@@ -428,19 +476,20 @@ class LlamaServer:
                 self._remote_ctx = _ctx_from_props(props)
                 name = str(props.get("model_path")
                            or props.get("model_alias") or "")
+                self._remote_name = name
                 self.job.log("llm: using the server on port %d (%s, %s context)"
                              % (self.port, Path(name).name or "model unknown",
                                 "%d" % self._remote_ctx if self._remote_ctx
                                 else "unknown"))
                 if self._remote_ctx and self._remote_ctx < int(
-                        self.llm.get("ctx_size", 32768)):
+                        self.llm.get("ctx_size", 65536)):
                     # Not a failure -- the reduce simply splits into more
                     # tiers -- but it is why a job through this port may take
                     # more calls than the same recording through our own.
                     self.job.log(
                         "llm: that is smaller than our own %d, so long "
                         "meetings will be consolidated in more steps"
-                        % int(self.llm.get("ctx_size", 32768)))
+                        % int(self.llm.get("ctx_size", 65536)))
                 # Our own runs keep whisper and the LLM out of VRAM at the same
                 # time (section 11.1). We cannot do that for a server we did
                 # not start, so say so rather than let a mysterious slowdown or
@@ -468,7 +517,7 @@ class LlamaServer:
         """
         if self.external and self._remote_ctx:
             return self._remote_ctx
-        return int(self.llm.get("ctx_size", 32768))
+        return int(self.llm.get("ctx_size", 65536))
 
     def _props(self) -> dict:
         try:
@@ -558,6 +607,21 @@ class LlamaServer:
         self.stop()
 
     # -- requests --------------------------------------------------------
+
+    def effort(self, requested: str):
+        """The reasoning effort this model accepts nearest `requested`.
+
+        Our own server: from the model table. A server on a port: from the
+        name of what it is serving, and none at all if we cannot tell -- an
+        unknown value is an HTTP 500 there, while omitting it takes the
+        model's own default.
+        """
+        from . import hardware
+
+        key = self.job.model_key
+        if self.external:
+            key = hardware.family_key(self._remote_name)
+        return hardware.effort_for(key, requested)
 
     def _post(self, path: str, payload: dict, timeout: float) -> dict:
         body = json.dumps(payload).encode("utf-8")
@@ -696,8 +760,9 @@ class LlamaServer:
                 "presence_penalty": 0.0, "repeat_penalty": 1.0,
             }
             kwargs = {"enable_thinking": True}
-            effort = effort if effort in VALID_EFFORT else "medium"
-            kwargs["reasoning_effort"] = effort
+            sent = self.effort(effort)
+            if sent:
+                kwargs["reasoning_effort"] = sent
         else:
             sampling = {
                 "temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
@@ -790,7 +855,16 @@ class LlamaServer:
                         self.job.id, self.job.duration_s / 3600.0)
                     self.job.current_call = None
                 text = strip_thinking(text)
+                self.last_finish = finish or ""
                 if text:
+                    if finish == "length":
+                        # Not an error, and not retried: the same call would
+                        # stop at the same place. But it used to pass in
+                        # silence, and a document that ends mid-sentence with
+                        # nothing said is the failure nobody notices.
+                        self.job.log(
+                            "llm: WARNING output reached max_tokens=%d and was "
+                            "cut off (%d tokens)" % (int(max_tokens), tokens))
                     return text
                 last = "empty completion (finish_reason=%s)" % (finish or "unknown")
                 if finish == "length" and payload["chat_template_kwargs"].get(

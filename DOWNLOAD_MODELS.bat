@@ -17,7 +17,7 @@ echo.
 echo   Meeting Summariser - downloading models
 echo   ---------------------------------------
 echo.
-echo   Total download: about 28 GB - the Python runtime, ffmpeg, 6 models
+echo   Total download: about 40 GB - the Python runtime, ffmpeg, 6 models
 echo   and the inference binaries for every graphics vendor.
 echo   This will take a while.
 echo   Already-downloaded files are skipped, so it is safe to re-run
@@ -72,15 +72,17 @@ call :get_optional "models\wav2vec2-align.json" 200 ^
   "https://github.com/NGJHD/Meeting-Summarizer/releases/download/align-wav2vec2-base-960h/wav2vec2-align.json" ^
   "Word alignment labels - 1 KB"
 
-rem  Both language models ship: the app picks by VRAM at startup and the UI
-rem  lets the user override, so either may be selected on any machine.
-call :get "models\Qwen3.8-27B-UD-IQ3_XXS.gguf" 10000000000 ^
-  "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-IQ3_XXS.gguf?download=true" ^
-  "Language model, Low Quality - 10.9 GB"
+rem  One language model, in two files: llama.cpp is given the first and opens
+rem  the second (the per-layer n-gram table) from the same folder itself. The
+rem  app places it to fit whatever card it finds, from 8 GB up, so there is no
+rem  second, smaller model any more (BUILD_NOTES 9az).
+call :get "models\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" 24700000000 ^
+  "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf?download=true" ^
+  "Language model, part 1 of 2 - 24.7 GB, this is the long one"
 
-call :get "models\Qwen3.8-27B-UD-IQ4_XS.gguf" 14000000000 ^
-  "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-IQ4_XS.gguf?download=true" ^
-  "Language model, High Quality - 14.3 GB, this is the long one"
+call :get "models\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf" 11500000000 ^
+  "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf?download=true" ^
+  "Language model, part 2 of 2 - 11.5 GB"
 
 rem  The speaker segmentation model is only published inside an archive.
 if exist "models\segmentation-3.0.onnx" (
@@ -141,7 +143,13 @@ call :getzip "runtime" "runtime\python.exe" 80000000 ^
 
 call :getffmpeg
 
-set "LLAMA_BUILD=b10852"
+rem  b13083 is the first tested build that runs Qwen4 (b13077 added it). The
+rem  CUDA 12.4 asset rather than 13.5: it shares the CUDA 12 runtime below with
+rem  whisper and asks nothing new of the display driver. On a card newer than
+rem  CUDA 12.4 the driver compiles its kernels once, about three minutes on the
+rem  first job, and caches them.
+set "LLAMA_BUILD=b13083"
+set "LLAMA_MIN_BUILD=13077"
 set "WHISPER_BUILD=b4938"
 set "GH=https://github.com/ggml-org"
 
@@ -272,7 +280,17 @@ set "URL=%~3"
 set "DESC=%~4"
 if "%SUB%"=="" ( set "DEST=bin" ) else ( set "DEST=bin\%SUB%" )
 
-if exist "%DEST%\llama-server.exe" goto :binskip
+if exist "%DEST%\llama-server.exe" (
+  rem  An older llama.cpp cannot load the current model: replace it rather
+  rem  than skip it. The build number is the one llama-server reports.
+  set "HAVE_BUILD=0"
+  for /f "tokens=2 delims=(," %%V in ('call "%DEST%\llama-server.exe" --version 2^>^&1 ^| findstr /c:"build "') do (
+    for /f "tokens=2" %%N in ("%%V") do set "HAVE_BUILD=%%N"
+  )
+  if !HAVE_BUILD! GEQ %LLAMA_MIN_BUILD% goto :binskip
+  echo   [....] Replacing llama.cpp build !HAVE_BUILD! in %DEST%
+  rmdir /S /Q "%DEST%"
+)
 if exist "%DEST%\whisper-cli.exe"  goto :binskip
 if "%SUB%"=="" if exist "bin\cudart64_12.dll" goto :binskip
 

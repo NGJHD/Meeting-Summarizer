@@ -43,7 +43,7 @@ Audio file
       └─> sherpa-onnx (CPU)    → speaker turns
            └─> merge           → speaker-attributed transcript
                 └─> chunk      → ~10k-token windows
-                     └─> map / group reduce / reduce (Qwen3.8-27B)
+                     └─> map / group reduce / reduce (Qwen4-35B-A3B)
                           └─> output\<meeting>\<meeting>_summary.md
 ```
 ## Design constraints
@@ -62,10 +62,15 @@ Three decisions shape everything else:
 
 ## Hardware
 
-Windows 11, at least 32GB RAM if there is no GPU
+Windows 11. The language model is Qwen4-35B-A3B (UD-Q4_K_XL), a mixture-of-experts
+model that the app places to fit whatever graphics card it finds: as many layers' experts
+on the card as fit, the rest in system RAM.
 
-If 15GB or more of VRAM is detected, the app auto-selects Qwen3.8-27B-UD-IQ4_XS.
-Otherwise it would be the Qwen3.8-27B-UD-IQ3_XXS.gguf.
+| Graphics card | System RAM | Language model speed |
+|---|---|---|
+| 16GB | 24GB or more | full speed |
+| 8GB | 32GB or more | roughly 60% of that |
+| none, or integrated | 32GB or more | runs on the processor |
 
 If no discrete GPU is detected, CPU will be used instead of the iGPU.
 
@@ -74,7 +79,7 @@ folder per backend and the right pair is chosen per engine.
 
 ### Using a language model you already run
 
-The Model dropdown has a third entry, **Port**. Choose it and a port box appears; the
+The Model dropdown has a second entry, **Port**. Choose it and a port box appears; the
 app then sends every language-model call to a llama-server already running on this
 machine at `127.0.0.1` on that port, and loads nothing of its own. The default is 9931,
 which is the port llama-server is moving its own default to.
