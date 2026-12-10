@@ -4131,6 +4131,19 @@ great deal from run to run** -- the map calls sample at temperature 0.7, and the
 chunk gave 4,247 tokens one run and 5,897 the next -- so one run's longest note says little
 about the next; the cap has to sit well above the typical note, not just above one draw.
 
+A third run, with the clip fix below in place, 87 minutes:
+
+| map note | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| tokens | 4,850 | 4,381 | 4,820 | 4,573 | 5,725 | 5,548 |
+
+All six finished on their own again. Summary **12,603** and minutes **10,538** tokens, both
+finished on their own with 32.6k of room, after ~4,000 tokens of thinking each. Across the
+three runs the longest map note was 5,897 (cap 8,000) and the longest document 12,603 plus
+its thinking -- which the old fixed 12,000 would have cut by a third. 45 voice clips for 15
+speakers, written under the new per-run names while the previous run's clips were still in
+the folder, and those removed afterwards.
+
 ### Reprocessing a recording lost its voice clips
 
 That second run produced *"samples: 0 clips for 15 speakers"*, and the finished page had
