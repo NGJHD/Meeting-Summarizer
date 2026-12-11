@@ -2,22 +2,18 @@
 
 <img width="895" height="468" alt="Meeting Summarizer" src="https://github.com/user-attachments/assets/25474576-1057-42e0-8076-e8a600d38cfa" />
 
-Turns a long meeting recording into Markdown minutes or a summary. **Entirely offline** - 
-nothing leaves the machine.
+A fully offline Windows app that turns a long meeting recording into a Markdown summary, minutes, or both, plus the full transcript. It is built for 3–5 hour recordings: unzip it, double-click `run.bat`, and load an MP3.
 
-Built for 3–5 hour recordings on Windows 11. The end user unzips a folder and
-double-clicks `run.bat`; there is no installer, no Python to set up, and no configuration
-to edit.
+- **Offline.** Speech recognition, speaker detection and the summary all run on this machine. Nothing is uploaded.
+- **Who said what.** Speakers are detected automatically. Play the three longest things each one said, type their names, and the document is tagged with them.
+- **Consistent.** Processing the same recording twice gives the same speakers.
+- **Summary, minutes or both.** Every output comes with the full speaker-attributed transcript.
+- **Fits your hardware.** It runs on a 16 GB or 8 GB graphics card, or on the processor alone.
+- **No setup.** There is no installer and no Python to install. Copy the folder to another PC and it works.
 
-Output is a meeting summary, minutes, or both, plus the full transcript. After a run you can play
-the three longest things each speaker said, type their names, and have the document
-tagged with the speaker names.
+## Usage
 
-Processing the same recording twice gives the same speakers. That sounds like it should
-go without saying; it did not hold before 1.3.0, and the measurement that shows it does
-now is in `BUILD_NOTES.md` §9au.
-
-## Using it
+### Getting started
 
 1. Download **`Meeting-Summariser-vX.Y.Z-full.zip`** from the latest release and unzip it
 2. Double click on `DOWNLOAD_MODELS.bat`
@@ -29,38 +25,7 @@ After that, you can just copy the entire folder (about 40GB with the models) to 
 
 Then, double-click `run.bat` and the UI will open ready for you to load your meeting's MP3 recording.
 
----
-
-# For Developers
-
-## Folder Structure
-
-```
-Audio file
- └─> ffmpeg                    → 16kHz mono WAV
-      ├─> whisper.cpp (GPU)    → words
-      │    └─> wav2vec2 (CPU)  → when each word was actually said
-      └─> sherpa-onnx (CPU)    → speaker turns
-           └─> merge           → speaker-attributed transcript
-                └─> chunk      → ~10k-token windows
-                     └─> map / group reduce / reduce (Qwen4-35B-A3B)
-                          └─> output\<meeting>\<meeting>_summary.md
-```
-## Design constraints
-
-Three decisions shape everything else:
-
-- **No PyTorch, anywhere.** All inference happens in prebuilt native binaries called over
-  subprocess or HTTP, or in ONNX models under onnxruntime. That is why diarization is
-  sherpa-onnx rather than pyannote.audio, and why word alignment is an ONNX export of
-  wav2vec2 rather than WhisperX.
-- **Nothing outside the app folder.** No `%APPDATA%`, no registry. Copy the folder to
-  another drive and it works unchanged; delete it and nothing is left behind.
-- **No internet at runtime.** No CDN, no fonts, no telemetry. The server binds to
-  `127.0.0.1` only. The one exception is the *Check for updates* button, which runs only
-  when pressed.
-
-## Hardware
+### What it needs
 
 Windows 11. The language model is Qwen4-35B-A3B (UD-Q4_K_XL), a mixture-of-experts
 model that the app places to fit whatever graphics card it finds: as many layers' experts
@@ -82,7 +47,7 @@ a newer driver than most machines have.
 All of this is detected at startup; there is nothing to configure. `bin\` carries one
 folder per backend and the right pair is chosen per engine.
 
-### Using a language model you already run
+#### Using a language model you already run
 
 The Model dropdown has a second entry, **Port**. Choose it and a port box appears; the
 app then sends every language-model call to a llama-server already running on this
@@ -97,7 +62,36 @@ The choice is remembered. It is also the only way to run this app without the la
 model, which is 36 GB of the download in two files: with Port selected, `run.bat` stops
 asking for it.
 
-## Layout
+## For Developers
+
+### Design constraints
+
+Three decisions shape everything else:
+
+- **No PyTorch, anywhere.** All inference happens in prebuilt native binaries called over
+  subprocess or HTTP, or in ONNX models under onnxruntime. That is why diarization is
+  sherpa-onnx rather than pyannote.audio, and why word alignment is an ONNX export of
+  wav2vec2 rather than WhisperX.
+- **Nothing outside the app folder.** No `%APPDATA%`, no registry. Copy the folder to
+  another drive and it works unchanged; delete it and nothing is left behind.
+- **No internet at runtime.** No CDN, no fonts, no telemetry. The server binds to
+  `127.0.0.1` only. The one exception is the *Check for updates* button, which runs only
+  when pressed.
+
+### Pipeline
+
+```
+Audio file
+ └─> ffmpeg                    → 16kHz mono WAV
+      ├─> whisper.cpp (GPU)    → words
+      │    └─> wav2vec2 (CPU)  → when each word was actually said
+      └─> sherpa-onnx (CPU)    → speaker turns
+           └─> merge           → speaker-attributed transcript
+                └─> chunk      → ~10k-token windows
+                     └─> map / group reduce / reduce (Qwen4-35B-A3B)
+                          └─> output\<meeting>\<meeting>_summary.md
+```
+### Layout
 
 | Path | |
 |---|---|
@@ -113,7 +107,7 @@ fetched by `DOWNLOAD_MODELS.bat` or copied with the release. The one exception i
 `tools/export_align_onnx.py`, which is tracked: the alignment model cannot be rebuilt
 without it, and it needs a PyTorch install the app deliberately does not have.
 
-## Releases
+### Releases
 
 Each release carries two zips, and they are not variants of the same thing.
 
@@ -144,7 +138,7 @@ once. Both are prereleases, deliberately — *Check for updates* reads GitHub's 
 release", and an asset-only release published normally would mask the real one. If you
 would rather build either yourself, the recipes are in `BUILD_NOTES.md`.
 
-## Documentation
+### Documentation
 
 - **`CLAUDE.md`** — the specification. Every design decision, and why.
 - **`BUILD_NOTES.md`** — what was actually measured: every flag that turned out not to
@@ -153,7 +147,7 @@ would rather build either yourself, the recipes are in `BUILD_NOTES.md`.
   than once — worth reading before changing the updater, the frontend cache headers, or
   anything that clusters.
 
-## Licence
+### Licence
 
 **MIT** — see [`LICENSE`](LICENSE). That covers the source here: `server/`, `web/`,
 `prompts/`, the batch files and the documentation.
